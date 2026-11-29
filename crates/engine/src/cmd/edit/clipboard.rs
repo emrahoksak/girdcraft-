@@ -53,7 +53,7 @@ fn copy_impl(s: &mut Session, p: &Json, cut: bool) -> Result<Json> {
         }
         packed
     };
-    let text = crate::display::range_text(&wb, sheet, range);
+    let text = crate::display::range_text(&wb, sheet, range)?;
     // The HTML rendering is for the host clipboard (UI); it can reach 4 MB, so agents and
     // scripts get it only when they ask for it.
     let html = if p.get("html").and_then(Json::as_bool) == Some(true) { crate::io::range_html(&wb, sheet, range, &text) } else { None };
@@ -321,9 +321,17 @@ fn paste_text(s: &mut Session, p: &Json, text: &str) -> Result<Json> {
         for (ri, row) in rows.iter().enumerate() {
             for (ci, v) in row.iter().enumerate() {
                 let Some(c) = at.offset(ri as i64, ci as i64) else { continue };
-                let mut cell = input_to_cell(v, sheet, c, &mut cx.wb).unwrap_or_else(|_| Some(Cell::value(Value::text(v.as_str()))));
+                let hc = html.get(ri).and_then(|r| r.get(ci));
+                // A cell the source styled as text (`mso-number-format:'@'`, `x:str`) stays text
+                // however its field reads, a formula included, keeping the cell's style (#4326).
+                let mut cell = if hc.is_some_and(|h| h.is_text) && !v.is_empty() {
+                    let style = cx.wb.sheet(sheet).map(|sh| sh.style_id(c)).unwrap_or_default();
+                    Some(Cell { value: gridcraft_core::cap_value(Value::text(v.as_str())), formula: None, style, py: None })
+                } else {
+                    input_to_cell(v, sheet, c, &mut cx.wb).unwrap_or_else(|_| Some(Cell::value(Value::text(v.as_str()))))
+                };
                 if let Some(cl) = cell.as_mut() {
-                    numeric_from_html(cl, v, html.get(ri).and_then(|r| r.get(ci)), &mut cx.wb);
+                    numeric_from_html(cl, v, hc, &mut cx.wb);
                 }
                 let sh = cx.sheet_mut(sheet)?;
                 match cell {
@@ -350,6 +358,10 @@ fn paste_text(s: &mut Session, p: &Json, text: &str) -> Result<Json> {
 /// field, so HTML that belongs to another copy (or a table laid out differently) changes nothing.
 fn numeric_from_html(cell: &mut Cell, field: &str, html: Option<&crate::clip_html::HtmlCell>, wb: &mut gridcraft_model::Workbook) {
     let Some(hc) = html else { return };
+    // A cell the source marked text (`mso-number-format:'@'`, `x:str`) never becomes a number (#4326).
+    if hc.is_text {
+        return;
+    }
     let Some(n) = hc.num else { return };
     if cell.formula.is_some() || !matches!(cell.value, Value::Text(_)) || wb.styles.get(cell.style).num_fmt.as_str() == "@" {
         return;

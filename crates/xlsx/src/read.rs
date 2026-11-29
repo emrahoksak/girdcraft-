@@ -7,9 +7,10 @@ use gridcraft_core::{DateSystem, RangeRef};
 use gridcraft_model::{
     CalcMode, CellPicture, DefinedName, PhoneticString, Sheet, ShowObjects, Style, StyleId, StyleTable, Visibility, Workbook, WorkbookView,
 };
+use gridcraft_model::workbook::{MAX_SHEET_NAME_UNITS, sheet_name_from, sheet_name_key, sheet_name_prefix, sheet_name_with_suffix};
 
 use crate::package::{Package, Rel};
-use crate::styles::{StylesIn, read_styles};
+use crate::styles::{DxfFilterColors, StylesIn, read_styles};
 use crate::xml::{self, El};
 use crate::{IoError, ReadReport};
 
@@ -23,6 +24,7 @@ pub struct Ctx<'a> {
     /// Cell format index → model style.
     pub xf_map: Vec<StyleId>,
     pub dxfs: Vec<Style>,
+    pub dxf_filter_colors: Vec<DxfFilterColors>,
     pub palette: Vec<u32>,
     pub date_system: DateSystem,
     pub styles: StyleTable,
@@ -68,8 +70,7 @@ const MAX_SHEETS: usize = 4096;
 /// `Arc<str>` of its own, so a hundred million tiny `<si/>` would ask for gigabytes.
 const MAX_STRINGS: usize = 4_000_000;
 
-/// Sheet names taken while reading, compared as `Workbook::sheet_index` compares them (ASCII case
-/// folded), with the next `(n)` suffix to try for each base, so renaming duplicates stays linear.
+/// Sheet titles reserved while reading, with the next suffix to try for each stem.
 #[derive(Default)]
 pub(crate) struct SheetNames {
     taken: HashSet<String>,
@@ -78,29 +79,31 @@ pub(crate) struct SheetNames {
 
 impl SheetNames {
     /// Records `name` as taken.
-    pub(crate) fn insert(&mut self, name: &str) {
-        self.taken.insert(name.to_ascii_lowercase());
+    pub(crate) fn insert(&mut self, name: &str) -> bool {
+        self.taken.insert(sheet_name_key(name))
+    }
+
+    /// Reserves an unchanged name before repairs can take it.
+    fn reserve(&mut self, name: &str) -> bool {
+        !name.trim().is_empty() && sheet_name_from(name) == name && self.insert(name)
     }
 
     /// A valid name for the `i`-th sheet based on `name`, not yet taken; it is recorded as taken.
     pub(crate) fn unique(&mut self, name: &str, i: usize) -> String {
-        let mut base: String = name.chars().filter(|c| !matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']')).take(31).collect();
+        let mut base = sheet_name_from(name);
         if base.trim().is_empty() {
             base = format!("Sheet{}", i + 1);
         }
-        if self.taken.insert(base.to_ascii_lowercase()) {
+        if self.insert(&base) {
             return base;
         }
-        let key: String = base.chars().take(25).collect::<String>().to_ascii_lowercase();
+        let stem = sheet_name_prefix(&base, MAX_SHEET_NAME_UNITS - 6).trim_end();
+        let key = sheet_name_key(stem);
         let mut n = self.next_suffix.get(&key).copied().unwrap_or(2);
         loop {
-            // 25 characters of the base, fewer once the suffix grows past ` (999)`, so the name
-            // stays within 31 characters however many duplicates there are.
-            let suffix = format!(" ({n})");
-            let short: String = base.chars().take(31usize.saturating_sub(suffix.len()).min(25)).collect();
-            let candidate = format!("{short}{suffix}");
+            let candidate = sheet_name_with_suffix(stem, &format!(" ({n})"));
             n = n.saturating_add(1);
-            if self.taken.insert(candidate.to_ascii_lowercase()) {
+            if self.insert(&candidate) {
                 self.next_suffix.insert(key, n);
                 return candidate;
             }
@@ -230,7 +233,7 @@ fn read_workbook_styles(cx: &mut Ctx<'_>, wb: &mut Workbook, wb_rels: &[Rel]) ->
     }
     if let Some(r) = find_rel(wb_rels, "styles").cloned() {
         if let Some(x) = cx.optional_xml(&r.target)? {
-            let StylesIn { xfs, dxfs, palette, named, num_fmts } = read_styles(&x, &checkboxes, &wb.theme.minor_font);
+            let StylesIn { xfs, dxfs, dxf_filter_colors, palette, named, table_styles, num_fmts } = read_styles(&x, &checkboxes, &wb.theme.minor_font);
             cx.num_fmts = num_fmts;
             // Cell format 0 is the Normal cell format: everything on it (font, number format,
             // fill, borders, alignment, protection) is what a cell without its own format shows
@@ -240,8 +243,11 @@ fn read_workbook_styles(cx: &mut Ctx<'_>, wb: &mut Workbook, wb_rels: &[Rel]) ->
             }
             cx.xf_map = xfs.into_iter().enumerate().map(|(i, s)| if i == 0 { StyleId::DEFAULT } else { cx.styles.intern(s) }).collect();
             cx.dxfs = dxfs;
+            cx.dxf_filter_colors = dxf_filter_colors;
             cx.palette = palette;
             wb.cell_styles = named;
+            // Named custom table styles ride with the style table, so a save writes them back.
+            cx.styles.table_styles = table_styles;
         }
     } else {
         cx.warn("no styles part");
@@ -331,6 +337,7 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
         phonetics: vec![],
         xf_map: vec![],
         dxfs: vec![],
+        dxf_filter_colors: vec![],
         palette: crate::tables::INDEXED.to_vec(),
         date_system: DateSystem::D1900,
         styles: StyleTable::default(),
@@ -411,8 +418,16 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
         rel_by_id.entry(r.id.as_str()).or_insert(r);
     }
     let mut names = SheetNames::default();
+    let reserved: Vec<bool> = sheet_els
+        .iter()
+        .map(|sheet| {
+            sheet.attr("id").and_then(|id| rel_by_id.get(id)).is_some_and(|rel| rel.kind == "worksheet")
+                && sheet.attr("name").is_some_and(|name| names.reserve(name))
+        })
+        .collect();
     for (i, se) in sheet_els.iter().enumerate() {
-        let name = se.attr("name").unwrap_or("").to_string();
+        let original_name = se.attr("name").unwrap_or("");
+        let name = sheet_name_prefix(original_name, 80);
         let rel = se.attr("id").and_then(|id| rel_by_id.get(id).copied()).cloned();
         let Some(rel) = rel else {
             cx.warn(format!("sheet \"{name}\" has no part; skipped"));
@@ -429,7 +444,10 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
             file_to_model.push(None);
             continue;
         }
-        let name = names.unique(&name, i);
+        let name = if reserved[i] { original_name.to_string() } else { names.unique(original_name, i) };
+        if name != original_name {
+            cx.warn(format!("worksheet {:?} was renamed to {name:?}", sheet_name_prefix(original_name, 80)));
+        }
         cx.legacy_formulas.clear();
         let (mut sheet, read_controls) = match crate::sheet_read::read_sheet(&mut cx, &rel.target, &name) {
             Ok(s) => s,
@@ -560,6 +578,26 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
             Ok(None) => cx.warn("macros (VBA project) reference a missing part and were dropped"),
             Err(IoError::TooLarge(m)) => return Err(IoError::TooLarge(m)),
             Err(e) => cx.warn(format!("macros (VBA project) could not be read and were dropped: {e}")),
+        }
+        // A signed project keeps its signature and its relationship part beside it, which the
+        // project read above does not cover: saving without the signature would present the
+        // macros as unsigned. Both live where Excel writes them, beside the project part.
+        let (dir, name) = crate::package::split_dir(&r.target);
+        if name == "vbaProject.bin" {
+            match cx.pkg.read(&format!("{dir}/vbaProjectSignature.bin")) {
+                Ok(Some(data)) => wb.vba_signature = Some(data.into()),
+                Ok(None) => {}
+                Err(IoError::TooLarge(m)) => return Err(IoError::TooLarge(m)),
+                Err(e) => cx.warn(format!("the VBA project's digital signature could not be kept: {e}")),
+            }
+            match cx.pkg.read(&format!("{dir}/_rels/{name}.rels")) {
+                Ok(Some(rels)) => match std::str::from_utf8(&rels) {
+                    Ok(xml) => wb.vba_project_rels = Some(xml.into()),
+                    Err(_) => cx.warn("the VBA project's relationship part is not text and was dropped"),
+                },
+                Ok(None) => {}
+                Err(e) => cx.warn(format!("the VBA project's relationship part could not be kept: {e}")),
+            }
         }
     }
     wb.preserved = kept.workbook(&mut cx, &wb_part, &wb_xml, &file_to_model);

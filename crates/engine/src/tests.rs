@@ -1600,6 +1600,25 @@ fn sort_and_filter() {
     assert_eq!(r["hiddenRows"], 1);
 }
 
+#[test]
+fn sorting_filtered_table_reapplies_filter_to_sorted_rows() {
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["ID", "Group", "Amount"], ["R01", "Keep", 30], ["R02", "Hide", 10], ["R03", "Keep", 20], ["R04", "Hide", 40], ["R05", "Keep", 5]]})).unwrap();
+    s.execute("cell.set", json!({"cell": "E2", "input": "=SUBTOTAL(109,C2:C6)"})).unwrap();
+    s.execute("cell.set", json!({"cell": "F2", "input": "=SUBTOTAL(9,C2:C6)"})).unwrap();
+    s.execute("insert.table", json!({"range": "A1:C6", "header": true, "name": "Orders"})).unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("data.filterBy", json!({"column": "B", "values": ["Keep"]})).unwrap();
+
+    s.execute("data.sort", json!({"range": "A1:C6", "header": true, "keys": [{"column": "C", "order": "asc"}]})).unwrap();
+
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    let hidden: Vec<u32> = sh.rows.iter().filter(|(_, row)| row.hidden).map(|(row, _)| *row).collect();
+    assert_eq!(hidden, vec![2, 5]);
+    assert_eq!(v(&s, "E2"), Value::Number(55.0));
+    assert_eq!(v(&s, "F2"), Value::Number(55.0));
+}
+
 /// Delete and the Clear commands on a filtered selection clear only the rows showing, as in
 /// Excel (#1419); rows hidden by hand are cleared with the rest.
 #[test]
@@ -2412,6 +2431,47 @@ fn tables_and_structured_refs() {
 }
 
 #[test]
+fn deleted_table_column_reference_stays_broken_after_recreation_and_xlsx_roundtrip() {
+    let mut s = s();
+    s.execute("sheet.rename", json!({"name": "Source"})).unwrap();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Key", "Amount", "Bonus"], ["a", 10, 100], ["b", 20, 200]]})).unwrap();
+    s.execute("insert.table", json!({"range": "A1:C3", "name": "Orders"})).unwrap();
+    s.execute("home.insertSheet", json!({"name": "Report"})).unwrap();
+    s.execute("cell.set", json!({"cell": "A1", "input": "=SUM(Orders[Amount])"})).unwrap();
+    s.execute("formulas.defineName", json!({"name": "OldAmount", "refersTo": "Orders[Amount]"})).unwrap();
+    s.execute("cell.set", json!({"cell": "A3", "input": "=SUM(OldAmount)"})).unwrap();
+
+    s.execute("sheet.activate", json!({"sheet": "Source"})).unwrap();
+    s.execute("home.deleteColumns", json!({"cols": "B:B"})).unwrap();
+    s.execute("sheet.activate", json!({"sheet": "Report"})).unwrap();
+    assert_eq!(v(&s, "A1"), Value::Error(gridcraft_core::CellError::Ref));
+    assert_eq!(formula_at(&s, "A1").as_deref(), Some("SUM(Orders['#REF!])"));
+    assert_eq!(v(&s, "A3"), Value::Error(gridcraft_core::CellError::Ref));
+    assert_eq!(formula_at(&s, "A3").as_deref(), Some("SUM(OldAmount)"));
+    assert_eq!(s.doc().unwrap().wb.names.iter().find(|name| name.name == "OldAmount").unwrap().formula, "Orders['#REF!]");
+    let bytes = gridcraft_xlsx::write_xlsx(&s.doc().unwrap().wb).unwrap();
+    let (reopened, _) = gridcraft_xlsx::read_xlsx(&bytes).unwrap();
+    let bytes = gridcraft_xlsx::write_xlsx(&reopened).unwrap();
+    s.execute("file.open", json!({"name": "deleted.xlsx", "base64": crate::io::base64_encode(&bytes)})).unwrap();
+
+    s.execute("sheet.activate", json!({"sheet": "Source"})).unwrap();
+    s.execute("home.insertColumns", json!({"cols": "B:B"})).unwrap();
+    s.execute("range.setValues", json!({"range": "B1", "values": [["Amount"], [1000], [2000]]})).unwrap();
+    s.execute("sheet.activate", json!({"sheet": "Report"})).unwrap();
+    s.execute("cell.set", json!({"cell": "A2", "input": "=SUM(Orders[Amount])"})).unwrap();
+
+    assert_eq!(v(&s, "A1"), Value::Error(gridcraft_core::CellError::Ref));
+    assert_eq!(v(&s, "A2"), Value::Number(3000.0));
+    assert_eq!(v(&s, "A3"), Value::Error(gridcraft_core::CellError::Ref));
+    let bytes = gridcraft_xlsx::write_xlsx(&s.doc().unwrap().wb).unwrap();
+    let (reopened, _) = gridcraft_xlsx::read_xlsx(&bytes).unwrap();
+    let report = reopened.sheet(1).unwrap();
+    assert_eq!(report.value(CellRef::new(0, 0)), Value::Error(gridcraft_core::CellError::Ref));
+    assert_eq!(report.value(CellRef::new(1, 0)), Value::Number(3000.0));
+    assert_eq!(report.value(CellRef::new(2, 0)), Value::Error(gridcraft_core::CellError::Ref));
+}
+
+#[test]
 fn structured_refs_to_columns_with_edge_spaces() {
     let mut s = s();
     s.execute("range.setValues", json!({"range": "A1", "values": [["Item", "Qty "], ["a", 2], ["b", 3]]})).unwrap();
@@ -2631,18 +2691,62 @@ fn table_header_formatted_as_accounting_keeps_its_text_as_the_column_name() {
 
 #[test]
 fn a_formula_moved_into_a_table_header_becomes_its_text() {
-    // Found by the command-sequence fuzzer: deleting a header row moved a formula into the
-    // header, which kept it while the XLSX writer wrote the column name there instead.
+    // Found by the command-sequence fuzzer: a formula in the header was kept while the XLSX
+    // writer wrote the column name there instead. Deleting the header row used to move one there;
+    // that is refused now (#3753), so the formula is entered into the header directly.
     let mut s = s();
-    s.execute("range.setValues", json!({"range": "A1", "values": [["Item", "Qty"], ["x", "=1+1"], ["y", 5]]})).unwrap();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Item", "Qty"], ["x", 4], ["y", 5]]})).unwrap();
     s.execute("insert.table", json!({"range": "A1:B3", "header": true})).unwrap();
-    s.execute("home.deleteRows", json!({"rows": "1:1"})).unwrap();
+    s.execute("cell.set", json!({"cell": "B1", "input": "=1+1"})).unwrap();
     let d = s.doc().unwrap();
     let sh = d.wb.sheet(0).unwrap();
     assert_eq!(sh.cell(CellRef::new(0, 1)).and_then(|x| x.formula.clone()), None);
-    assert_eq!(v(&s, "B1"), Value::text("2"));
-    let names: Vec<_> = sh.tables[0].columns.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(names, ["x", "2"]);
+    let header = v(&s, "B1");
+    assert_eq!(sh.tables[0].columns[1].name.as_str(), header.as_text().unwrap());
+    reopen(&mut s);
+    assert_eq!(v(&s, "B1"), header);
+}
+
+#[test]
+fn deleting_only_a_table_header_row_is_refused() {
+    // #3753: deleting row 1 made the first record the header, dropped it from the totals and
+    // rewrote `Orders[Amount]` as `Orders[10]`. Like Excel, it is refused and nothing changes.
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Item", "Amount"], ["a", 10], ["b", 20], ["c", 30]]})).unwrap();
+    s.execute("insert.table", json!({"range": "A1:B4", "header": true, "name": "Orders"})).unwrap();
+    s.execute("table.totalRow", json!({"table": "Orders", "on": true})).unwrap();
+    s.execute("table.totalFunction", json!({"table": "Orders", "column": "Amount", "function": "sum"})).unwrap();
+    s.execute("home.insertSheet", json!({"name": "Report"})).unwrap();
+    s.execute(
+        "range.setValues",
+        json!({"range": "A1", "values": [["=SUM(Orders[Amount])"], ["=ROWS(Orders[Amount])"], ["=Orders[[#Totals],[Amount]]"]]}),
+    )
+    .unwrap();
+    s.execute("sheet.activate", json!({"sheet": "Sheet1"})).unwrap();
+    let report = |s: &mut Session| {
+        let f = s.execute("sheet.read", json!({"sheet": "Report", "range": "A1:A3", "formulas": true})).unwrap().to_string();
+        let d = s.doc().unwrap();
+        let sh = d.wb.sheet(d.wb.sheet_index("Report").unwrap()).unwrap();
+        (f, (0..3).map(|r| sh.value(CellRef::new(r, 0))).collect::<Vec<_>>())
+    };
+    let before = report(&mut s);
+    assert!(before.0.contains("Orders[Amount]"), "{}", before.0);
+    assert_eq!(before.1, [Value::Number(60.0), Value::Number(3.0), Value::Number(60.0)]);
+    for rows in ["1:1", "1:2", "1:4"] {
+        let e = s.execute("home.deleteRows", json!({"rows": rows})).unwrap_err();
+        assert!(e.to_string().contains("shift cells in a table"), "{rows}: {e}");
+    }
+    let d = s.doc().unwrap();
+    let t = &d.wb.active().unwrap().tables[0];
+    assert_eq!(t.range.a1(), "A1:B5");
+    let names: Vec<_> = t.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["Item", "Amount"]);
+    assert_eq!(report(&mut s), before);
+    // Deleting a record, or the whole table with its header, still works.
+    s.execute("home.deleteRows", json!({"rows": "3:3"})).unwrap();
+    assert_eq!(report(&mut s).1, [Value::Number(40.0), Value::Number(2.0), Value::Number(40.0)]);
+    s.execute("home.deleteRows", json!({"rows": "1:4"})).unwrap();
+    assert!(s.doc().unwrap().wb.active().unwrap().tables.is_empty());
 }
 
 #[test]
@@ -2955,6 +3059,255 @@ fn part_of_a_legacy_array_cant_be_changed() {
     // Replacing the whole array is fine.
     s.execute("range.setValues", json!({"range": "A1", "values": [[1], [2], [3]]})).unwrap();
     assert_eq!(v(&s, "A2"), Value::Number(2.0));
+}
+
+#[test]
+fn a_legacy_arrays_formula_cell_alone_cant_be_changed() {
+    // #3894: clearing or overwriting only the first cell of a multi-cell legacy array removed
+    // the whole array (Excel refuses the edit and keeps the array).
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "A1", "values": [[10], [20], [30]]})).unwrap();
+    s.execute("selection.set", json!({"range": "C1:C3"})).unwrap();
+    s.execute("cell.set", json!({"cell": "C1", "input": "=A1:A3*2", "array": true})).unwrap();
+    s.execute("cell.set", json!({"cell": "E1", "input": "=SUM(C1:C3)"})).unwrap();
+    s.execute("cell.set", json!({"cell": "G1", "input": "999"})).unwrap();
+    let kept = |s: &Session| {
+        assert_eq!([v(s, "C1"), v(s, "C2"), v(s, "C3"), v(s, "E1")], [20.0, 40.0, 60.0, 120.0].map(Value::Number));
+    };
+    kept(&s);
+    for (id, p) in [
+        ("edit.clearContents", json!({"range": "C1"})),
+        ("edit.clearAll", json!({"range": "C1"})),
+        ("range.setValues", json!({"range": "C1", "values": [[999]]})),
+        ("cell.set", json!({"cell": "C1", "input": "999"})),
+    ] {
+        let e = s.execute(id, p).unwrap_err();
+        assert!(e.to_string().contains("part of an array"), "{id}: {e}");
+        kept(&s);
+    }
+    s.execute("edit.copy", json!({"range": "G1"})).unwrap();
+    let e = s.execute("edit.paste", json!({"at": "C1"})).unwrap_err();
+    assert!(e.to_string().contains("part of an array"), "{e}");
+    kept(&s);
+    // Changing the whole array is fine.
+    s.execute("range.setValues", json!({"range": "C1", "values": [[999], [999], [999]]})).unwrap();
+    assert_eq!(v(&s, "E1"), Value::Number(2997.0));
+    s.execute("edit.undo", json!({})).unwrap();
+    kept(&s);
+    s.execute("edit.clearContents", json!({"range": "B1:C5"})).unwrap();
+    assert_eq!([v(&s, "C2"), v(&s, "E1")], [Value::Empty, Value::Number(0.0)]);
+}
+
+fn legacy_array_c1_c3() -> Session {
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "A1", "values": [[10], [20], [30]]})).unwrap();
+    s.execute("selection.set", json!({"range": "C1:C3"})).unwrap();
+    s.execute("cell.set", json!({"cell": "C1", "input": "=A1:A3*2", "array": true})).unwrap();
+    s
+}
+
+#[test]
+fn a_whole_array_write_with_blank_entries_is_not_part_of_an_array() {
+    // The blanks over the array's unstored spill cells leave no trace in the cell diff, but the
+    // write still covers every cell of the array.
+    let mut s = legacy_array_c1_c3();
+    s.execute("range.setValues", json!({"range": "C1", "values": [[999], [null], [null]]})).unwrap();
+    assert_eq!([v(&s, "C1"), v(&s, "C2")], [Value::Number(999.0), Value::Empty]);
+    // A write that stops short of the array is still refused.
+    let mut s = legacy_array_c1_c3();
+    let e = s.execute("range.setValues", json!({"range": "C1", "values": [[999], [null]]})).unwrap_err();
+    assert!(e.to_string().contains("part of an array"), "{e}");
+}
+
+#[test]
+fn clearing_ranges_that_together_cover_a_legacy_array_works() {
+    let mut s = legacy_array_c1_c3();
+    s.execute("edit.clearContents", json!({"range": "C1,C2:C3"})).unwrap();
+    assert_eq!([v(&s, "C1"), v(&s, "C3")], [Value::Empty, Value::Empty]);
+    let mut s = legacy_array_c1_c3();
+    let e = s.execute("edit.clearContents", json!({"range": "C1,C3"})).unwrap_err();
+    assert!(e.to_string().contains("part of an array"), "{e}");
+}
+
+#[test]
+fn clearing_a_legacy_array_across_a_filtered_row_is_refused() {
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["h"], [1], [2], [3]]})).unwrap();
+    s.execute("selection.set", json!({"range": "C2:C4"})).unwrap();
+    s.execute("cell.set", json!({"cell": "C2", "input": "=A2:A4*2", "array": true})).unwrap();
+    s.execute("selection.set", json!({"cell": "A1"})).unwrap();
+    s.execute("data.filter", json!({})).unwrap();
+    s.execute("data.filterBy", json!({"column": "A", "values": ["1", "3"]})).unwrap();
+    assert!(s.doc().unwrap().wb.sheet(0).unwrap().rows.get(&2).is_some_and(|r| r.hidden), "row 3 is filtered out");
+    let e = s.execute("edit.clearContents", json!({"range": "C2:C4"})).unwrap_err();
+    assert!(e.to_string().contains("part of an array"), "{e}");
+    assert_eq!([v(&s, "C2"), v(&s, "C3"), v(&s, "C4")], [2.0, 4.0, 6.0].map(Value::Number));
+}
+
+#[test]
+fn a_legacy_array_over_a_spill_area_takes_its_range_and_blocks_the_spill() {
+    // #2949: with its top-left cell outside the spill area, the legacy array showed #SPILL! and
+    // the dynamic array kept spilling, so the saved file held two overlapping array ranges.
+    let row = |s: &Session, cells: &[&str]| cells.iter().map(|c| v(s, c)).collect::<Vec<_>>();
+    let ones = vec![Value::Number(1.0); 3];
+    let spill = Value::Error(gridcraft_core::CellError::Spill);
+    let mut s = s();
+    s.execute("cell.set", json!({"cell": "D1", "input": "=SEQUENCE(5)"})).unwrap();
+    s.execute("cell.set", json!({"cell": "H1", "input": "=SUM(D1:D5)"})).unwrap();
+    s.execute("selection.set", json!({"range": "C3:E3"})).unwrap();
+    s.execute("cell.set", json!({"cell": "C3", "input": "=1", "array": true})).unwrap();
+    assert_eq!(row(&s, &["C3", "D3", "E3"]), ones);
+    assert_eq!(row(&s, &["D1", "D2", "D4", "D5", "H1"]), vec![spill.clone(), Value::Empty, Value::Empty, Value::Empty, spill.clone()]);
+    // A full recalculation agrees, whatever order it evaluates the two formulas in.
+    s.execute("formulas.calculateNow", json!({})).unwrap();
+    assert_eq!(row(&s, &["C3", "D3", "E3"]), ones);
+    assert_eq!(v(&s, "D1"), spill);
+    // Saved and reopened, the sheet holds one array over C3:E3 and no spill over it.
+    reopen(&mut s);
+    assert_eq!(row(&s, &["C3", "D3", "E3"]), ones);
+    assert_eq!(v(&s, "D1"), spill);
+    assert!(!s.doc().unwrap().wb.sheet(0).unwrap().spill_ranges.contains_key(&CellRef::parse("D1").unwrap()));
+    // Deleting the array lets the dynamic array spill again.
+    s.execute("edit.clearContents", json!({"range": "C3:E3"})).unwrap();
+    assert_eq!(row(&s, &["D1", "D3", "D5", "H1"]), vec![Value::Number(1.0), Value::Number(3.0), Value::Number(5.0), Value::Number(15.0)]);
+    // Undo brings the array back over the spill, and Redo deletes it again.
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(row(&s, &["C3", "D3", "E3"]), ones);
+    assert_eq!(v(&s, "D1"), spill);
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(v(&s, "D3"), Value::Number(3.0));
+
+    // One array over two spill areas blocks both.
+    let mut s = self::s();
+    s.execute("cell.set", json!({"cell": "D1", "input": "=SEQUENCE(5)"})).unwrap();
+    s.execute("cell.set", json!({"cell": "F1", "input": "=SEQUENCE(5,1,10)"})).unwrap();
+    s.execute("selection.set", json!({"range": "C3:G3"})).unwrap();
+    s.execute("cell.set", json!({"cell": "C3", "input": "=1", "array": true})).unwrap();
+    assert_eq!(row(&s, &["C3", "D3", "E3", "F3", "G3"]), vec![Value::Number(1.0); 5]);
+    assert_eq!(row(&s, &["D1", "F1", "F2"]), vec![spill.clone(), spill.clone(), Value::Empty]);
+    s.execute("edit.clearContents", json!({"range": "C3:G3"})).unwrap();
+    assert_eq!(row(&s, &["D3", "F3"]), vec![Value::Number(3.0), Value::Number(12.0)]);
+}
+
+#[test]
+fn a_dynamic_array_recalculated_later_stays_off_a_legacy_array() {
+    // #2949 review: the dynamic array is recalculated without the legacy array (only its
+    // precedent changed), when it was blocked and when it grows into the legacy array's range.
+    let spill = Value::Error(gridcraft_core::CellError::Spill);
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "A1", "values": [[5], [2]]})).unwrap();
+    s.execute("cell.set", json!({"cell": "D1", "input": "=SEQUENCE(A1)"})).unwrap();
+    s.execute("cell.set", json!({"cell": "G1", "input": "=SEQUENCE(A2)"})).unwrap();
+    s.execute("selection.set", json!({"range": "C3:E3"})).unwrap();
+    s.execute("cell.set", json!({"cell": "C3", "input": "=1", "array": true})).unwrap();
+    s.execute("selection.set", json!({"range": "F5:H5"})).unwrap();
+    s.execute("cell.set", json!({"cell": "F5", "input": "=2", "array": true})).unwrap();
+    assert_eq!([v(&s, "D1"), v(&s, "G1"), v(&s, "G2")], [spill.clone(), Value::Number(1.0), Value::Number(2.0)]);
+    s.execute("range.setValues", json!({"range": "A1", "values": [[6], [8]]})).unwrap();
+    assert_eq!([v(&s, "D1"), v(&s, "G1"), v(&s, "G3")], [spill.clone(), spill.clone(), Value::Empty]);
+    assert_eq!([v(&s, "D3"), v(&s, "G5"), v(&s, "H5")], [Value::Number(1.0), Value::Number(2.0), Value::Number(2.0)]);
+    let d = s.doc().unwrap();
+    let ranges: Vec<_> = d.wb.sheet(0).unwrap().spill_ranges.values().map(|r| r.a1()).collect();
+    assert_eq!(ranges.len(), 2, "{ranges:?}");
+    assert!(ranges.contains(&"C3:E3".to_string()) && ranges.contains(&"F5:H5".to_string()), "{ranges:?}");
+    // Back within bounds, G1 spills again; D1's area still overlaps C3:E3.
+    s.execute("range.setValues", json!({"range": "A2", "values": [[3]]})).unwrap();
+    assert_eq!([v(&s, "D1"), v(&s, "G3")], [spill.clone(), Value::Number(3.0)]);
+}
+
+#[test]
+fn a_legacy_array_too_large_to_lay_out_still_blocks_a_spill() {
+    // #2949 review: a legacy array over more cells than a result may hold shows #NUM! and lays
+    // nothing out, but it still takes its range, so a dynamic array can't spill into it.
+    let mut s = s();
+    s.execute("selection.set", json!({"range": "B2:Q1048576"})).unwrap();
+    s.execute("cell.set", json!({"cell": "B2", "input": "=1", "array": true})).unwrap();
+    assert_eq!(v(&s, "B2"), Value::Error(gridcraft_core::CellError::Num));
+    // C1:C3 overlaps the range below its anchor B2, which holds the only stored cell.
+    s.execute("cell.set", json!({"cell": "C1", "input": "=SEQUENCE(3)"})).unwrap();
+    assert_eq!(
+        [v(&s, "C1"), v(&s, "C2"), v(&s, "B2")],
+        [Value::Error(gridcraft_core::CellError::Spill), Value::Empty, Value::Error(gridcraft_core::CellError::Num)]
+    );
+    assert!(s.doc().unwrap().wb.sheet(0).unwrap().spill_ranges.is_empty());
+    // Outside its range, a dynamic array spills.
+    s.execute("cell.set", json!({"cell": "S1", "input": "=SEQUENCE(3)"})).unwrap();
+    assert_eq!(v(&s, "S3"), Value::Number(3.0));
+}
+
+#[test]
+fn deleting_or_shrinking_a_legacy_array_too_large_to_lay_out_unblocks_a_spill() {
+    // #2949 review: the #NUM! array had laid out no spill range, so nothing marked its cells as
+    // freed, and C1 (to the right of its formula cell) stayed #SPILL! until Calculate Now.
+    for shrink in [true, false] {
+        let mut s = s();
+        s.execute("selection.set", json!({"range": "B2:Q1048576"})).unwrap();
+        s.execute("cell.set", json!({"cell": "B2", "input": "=1", "array": true})).unwrap();
+        s.execute("cell.set", json!({"cell": "C1", "input": "=SEQUENCE(3)"})).unwrap();
+        assert_eq!(v(&s, "C1"), Value::Error(gridcraft_core::CellError::Spill));
+        if shrink {
+            s.execute("selection.set", json!({"range": "B2:B4"})).unwrap();
+            s.execute("cell.set", json!({"cell": "B2", "input": "=1", "array": true})).unwrap();
+            assert_eq!(v(&s, "B4"), Value::Number(1.0));
+        } else {
+            s.execute("edit.clearContents", json!({"range": "B2"})).unwrap();
+        }
+        assert_eq!([v(&s, "C1"), v(&s, "C3")], [Value::Number(1.0), Value::Number(3.0)], "shrink: {shrink}");
+    }
+}
+
+#[test]
+fn a_legacy_array_entered_over_formulas_recalculates_what_they_fed() {
+    // #2949 review: the formulas the array overwrote (other than its own top-left cell) weren't
+    // marked as changed. An overwritten dynamic array was evaluated again as if still there and
+    // emptied its old spill area, the array's value included, and an overwritten legacy array
+    // kept its range, which blocked a spill there until Calculate Now.
+    let array = |s: &mut Session, range: &str, input: &str| {
+        s.execute("selection.set", json!({"range": range})).unwrap();
+        let at = range.split(':').next().unwrap();
+        s.execute("cell.set", json!({"cell": at, "input": input, "array": true})).unwrap();
+    };
+
+    // What read a formula or a value there reads the array's value (this already worked).
+    let mut s = s();
+    s.execute("cell.set", json!({"cell": "B1", "input": "=5"})).unwrap();
+    s.execute("cell.set", json!({"cell": "C1", "input": "6"})).unwrap();
+    s.execute("cell.set", json!({"cell": "E1", "input": "=B1*10+C1"})).unwrap();
+    array(&mut s, "A1:C1", "={1,2,3}");
+    assert_eq!([v(&s, "B1"), v(&s, "C1"), v(&s, "E1")], [Value::Number(2.0), Value::Number(3.0), Value::Number(23.0)]);
+
+    // A dynamic array's spill goes with its formula, and the array's value is shown in its place.
+    let mut s = self::s();
+    s.execute("cell.set", json!({"cell": "B1", "input": "=SEQUENCE(3)"})).unwrap();
+    s.execute("cell.set", json!({"cell": "D1", "input": "=SUM(B1:B3)"})).unwrap();
+    array(&mut s, "A1:B1", "=1");
+    assert_eq!([v(&s, "B1"), v(&s, "B2"), v(&s, "B3"), v(&s, "D1")], [Value::Number(1.0), Value::Empty, Value::Empty, Value::Number(1.0)]);
+    assert!(!s.doc().unwrap().wb.sheet(0).unwrap().spill_ranges.contains_key(&CellRef::parse("B1").unwrap()));
+
+    // A legacy array's range is freed: once the new array goes too, a dynamic array spills there.
+    let mut s = self::s();
+    array(&mut s, "B1:B2", "=7");
+    array(&mut s, "A1:B3", "=1");
+    s.execute("cell.set", json!({"cell": "A1", "input": "0"})).unwrap();
+    s.execute("cell.set", json!({"cell": "A2", "input": "=SEQUENCE(1,2)"})).unwrap();
+    assert_eq!([v(&s, "A2"), v(&s, "B2"), v(&s, "B1")], [Value::Number(1.0), Value::Number(2.0), Value::Empty]);
+}
+
+#[test]
+fn clearing_or_overwriting_a_dynamic_array_unblocks_the_one_it_blocked() {
+    // #2340: F13's area overlaps C14's spill, and stayed #SPILL! after C14 was cleared (or a value
+    // typed over it) until Calculate Now, because F13 is to the right of C14.
+    for replace in [None, Some(5)] {
+        let mut s = s();
+        s.execute("cell.set", json!({"cell": "C14", "input": "=SEQUENCE(1,7)"})).unwrap();
+        s.execute("cell.set", json!({"cell": "F13", "input": "=SEQUENCE(5,2)"})).unwrap();
+        assert_eq!(v(&s, "F13"), Value::Error(gridcraft_core::CellError::Spill));
+        match replace {
+            None => s.execute("edit.clearContents", json!({"range": "C14"})).unwrap(),
+            Some(n) => s.execute("cell.set", json!({"cell": "C14", "input": n})).unwrap(),
+        };
+        assert_eq!([v(&s, "F13"), v(&s, "G17")], [Value::Number(1.0), Value::Number(10.0)], "{replace:?}");
+    }
 }
 
 #[test]
@@ -4568,6 +4921,7 @@ fn add_image(s: &mut Session, cell: &str, mode: gridcraft_model::AnchorMode) -> 
         data: tiny_png().into(),
         mime: "image/png".into(),
         alt: String::new(),
+        macro_: String::new(),
     });
     id
 }
@@ -5087,6 +5441,25 @@ fn editing_a_note_or_a_comment_keeps_its_thread() {
     let d = s.doc().unwrap();
     let replaced = &d.wb.active().unwrap().comments[&CellRef::parse("B2").unwrap()];
     assert!(!replaced.threaded && replaced.replies.is_empty());
+}
+
+/// A protected sheet locks its drawing objects, notes included: adding or editing a note was
+/// accepted, and saved, on a protected sheet.
+#[test]
+fn notes_respect_sheet_protection() {
+    let mut s = s();
+    s.execute("review.newNote", json!({"cell": "B1", "text": "Original", "author": "QA"})).unwrap();
+    s.execute("review.protectSheet", json!({})).unwrap();
+    let before = s.doc().unwrap().wb.clone();
+    let undo_len = s.doc().unwrap().undo.len();
+    assert!(s.execute("review.newNote", json!({"cell": "A1", "text": "New note", "author": "QA"})).is_err());
+    assert!(s.execute("review.newNote", json!({"cell": "B1", "text": "Updated", "author": "QA"})).is_err());
+    assert!(s.execute("review.newComment", json!({"cell": "A1", "text": "New comment"})).is_err());
+    assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().wb, &before));
+    assert_eq!(s.doc().unwrap().undo.len(), undo_len);
+    let comments = &s.doc().unwrap().wb.active().unwrap().comments;
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[&CellRef::parse("B1").unwrap()].text, "Original");
 }
 
 /// A cut moves the block's notes, hyperlinks and merged areas with it. The source's cells and

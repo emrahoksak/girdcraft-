@@ -181,6 +181,7 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (
         custom_height: ((sheet.default_row_height - gridcraft_model::DEFAULT_ROW_HEIGHT).abs() > 0.01).then_some(true),
         outline_level_row: (max_row_outline > 0).then_some(u32::from(max_row_outline)),
         outline_level_col: (max_col_outline > 0).then_some(u32::from(max_col_outline)),
+        zero_height: sheet.rows_hidden_by_default.then_some(true),
         ..Default::default()
     });
 
@@ -319,6 +320,8 @@ fn build_craft_view(sheet: &Sheet, selected: bool) -> CraftSheetView {
         show_row_col_headers: (!sheet.show_headings).then_some(false),
         show_formulas: sheet.show_formulas.then_some(true),
         show_zeros: (!sheet.show_zeros).then_some(false),
+        show_ruler: (!sheet.show_ruler).then_some(false),
+        show_white_space: (!sheet.show_white_space).then_some(false),
         show_outline_symbols: (!sheet.show_outline_symbols).then_some(false),
         right_to_left: sheet.right_to_left.then_some(true),
         view: (sheet.view != gridcraft_model::SheetViewMode::Normal).then(|| sheet.view.as_str().to_string()),
@@ -549,7 +552,7 @@ fn build_sheet_printing<'a>(sheet: &'a Sheet, print: &mut CraftPrint, rels: &mut
 fn build_sheet_rules(sheet: &Sheet, features: &mut CraftFeatures, rels: &mut Rels, out: &mut Out) -> (String, String) {
     let mut frag = String::new();
     if let Some(p) = &sheet.protection {
-        frag.push_str("<sheetProtection sheet=\"1\" objects=\"1\" scenarios=\"1\"");
+        frag.push_str("<sheetProtection sheet=\"1\" objects=\"1\"");
         for (attr, allowed) in [
             ("formatCells", p.format_cells),
             ("formatColumns", p.format_columns),
@@ -560,6 +563,7 @@ fn build_sheet_rules(sheet: &Sheet, features: &mut CraftFeatures, rels: &mut Rel
             ("deleteRows", p.delete_rows),
             ("sort", p.sort),
             ("autoFilter", p.autofilter),
+            ("scenarios", p.scenarios),
         ] {
             if allowed {
                 let _ = write!(frag, " {attr}=\"0\"");
@@ -687,16 +691,18 @@ fn build_craft_rows(data: SheetCellData<'_>, sid: &dyn Fn(gridcraft_model::Style
             (None, Some(b)) => b,
             (None, None) => break,
         };
-        let info = match row_infos.next_if(|(entry_row, _)| **entry_row == row) {
-            Some((_, info)) => *info,
-            None => LineInfo::default(),
+        // With rows hidden by default, a row without an entry is hidden and one with an entry is
+        // written even when it has nothing else on it, so it still shows on reopening (#4502).
+        let (info, listed) = match row_infos.next_if(|(entry_row, _)| **entry_row == row) {
+            Some((_, info)) => (*info, true),
+            None => (sheet.blank_row_info(), false),
         };
         let first = next;
         while keys.get(next).is_some_and(|(cell, _)| cell.row == row) {
             next += 1;
         }
         let cells = keys.get(first..next).unwrap_or_default();
-        if cells.is_empty() && info == LineInfo::default() {
+        if cells.is_empty() && info == LineInfo::default() && !(listed && sheet.rows_hidden_by_default) {
             continue;
         }
         let mut craft_cells = Vec::with_capacity(cells.len());
@@ -732,6 +738,7 @@ fn build_craft_rows(data: SheetCellData<'_>, sid: &dyn Fn(gridcraft_model::Style
                 },
                 sid,
                 out,
+                &sheet.name,
             ));
         }
         rows.push(CraftRow {
@@ -749,7 +756,11 @@ fn build_craft_rows(data: SheetCellData<'_>, sid: &dyn Fn(gridcraft_model::Style
     rows
 }
 
-fn build_craft_cell(input: CellWriteInput<'_>, sid: &dyn Fn(gridcraft_model::StyleId) -> u32, out: &mut Out) -> CraftCell {
+/// Excel repairs a file whose formulas nest more than 64 functions deep (its documented limit),
+/// so the writer warns about such a cell instead of refusing the save (#4435).
+const MAX_FUNCTION_NESTING: u32 = 64;
+
+fn build_craft_cell(input: CellWriteInput<'_>, sid: &dyn Fn(gridcraft_model::StyleId) -> u32, out: &mut Out, sheet_name: &str) -> CraftCell {
     let CellWriteInput { reference: c, cell, picture, header_override: ov, spill_value: extra, dynamic_range: dynamic } = input;
     let style = cell.map(|x| sid(x.style)).unwrap_or(0);
     let at = to_craft_cell_ref(c);
@@ -790,6 +801,19 @@ fn build_craft_cell(input: CellWriteInput<'_>, sid: &dyn Fn(gridcraft_model::Sty
     } else {
         None
     };
+    // A formula nested deeper than Excel accepts still saves, but Excel may flag the file for
+    // repair, so the caller can tell the user (#4435). The tree is cached on the formula, so
+    // this is a walk, not a re-parse.
+    if let Some(f) = formula
+        && let Some(depth) = f.with_expr(gridcraft_formula::function_nesting)
+        && depth > MAX_FUNCTION_NESTING
+    {
+        out.warn(format!(
+            "cell {}!{}: its formula nests {depth} functions deep; Excel allows 64 and may flag this file for repair",
+            gridcraft_formula::quote_sheet(sheet_name),
+            c.a1()
+        ));
+    }
     let text = formula.map(|f| crate::fmla::to_file(f)).or(py_text);
     if let Some(text) = text {
         let (kind, range) = match (formula.and_then(|f| f.array), dynamic) {

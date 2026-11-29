@@ -2,29 +2,46 @@ use super::controls::act;
 use super::{Align2, Cat, Rect, Sense, SheetApp, Stroke, StrokeKind, Tokens, Ui, json, pos2, theme, vec2};
 
 /// A gallery of table styles drawn as mini tables.
-pub(super) fn table_gallery(app: &mut SheetApp, ui: &mut Ui, cmd: &str) {
-    ui.set_width(430.0);
+pub(super) fn table_gallery(app: &mut SheetApp, ui: &mut Ui, cmd: &str, focus_first: bool) {
     let Some(wb) = app.session.active().map(|d| d.wb.clone()) else { return };
-    for (fam, n) in [("Light", 21u32), ("Medium", 28), ("Dark", 11)] {
-        ui.label(egui::RichText::new(fam).strong());
-        egui::Grid::new(("tg", fam)).spacing(vec2(4.0, 4.0)).show(ui, |ui| {
-            for i in 1..=n {
-                let name = format!("TableStyle{fam}{i}");
-                let (r, resp) = ui.allocate_exact_size(vec2(54.0, 38.0), Sense::click());
-                paint_table_swatch(ui, r, &wb, &name);
-                if resp.hovered() {
-                    ui.painter().rect_stroke(r.expand(1.5), 2.0, Stroke::new(2.0, Tokens::get(ui.ctx()).cat(Cat::Orange)), StrokeKind::Outside);
-                }
-                if resp.on_hover_text(&name).clicked() {
-                    act(app, cmd, json!({"style": name}));
-                    ui.close();
-                }
-                if i % 7 == 0 {
-                    ui.end_row();
-                }
-            }
-        });
+    let focus_pending = ui.id().with("table_gallery_focus");
+    if focus_first {
+        ui.data_mut(|data| data.insert_temp(focus_pending, true));
     }
+    let focus_pending_widget = ui.data(|data| data.get_temp::<bool>(focus_pending).unwrap_or(false));
+    let height = ui.available_height();
+    egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+        ui.set_width(430.0);
+        for (fam, n) in [("Light", 21u32), ("Medium", 28), ("Dark", 11)] {
+            ui.label(egui::RichText::new(fam).strong());
+            egui::Grid::new(("tg", fam)).spacing(vec2(4.0, 4.0)).show(ui, |ui| {
+                for i in 1..=n {
+                    let name = format!("TableStyle{fam}{i}");
+                    let (r, resp) = ui.allocate_exact_size(vec2(54.0, 38.0), Sense::click());
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &name));
+                    if focus_pending_widget && fam == "Light" && i == 1 {
+                        if resp.has_focus() {
+                            ui.data_mut(|data| data.remove::<bool>(focus_pending));
+                        } else {
+                            resp.request_focus();
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    paint_table_swatch(ui, r, &wb, &name);
+                    if resp.hovered() || resp.has_focus() {
+                        ui.painter().rect_stroke(r.expand(1.5), 2.0, Stroke::new(2.0, Tokens::get(ui.ctx()).cat(Cat::Orange)), StrokeKind::Outside);
+                    }
+                    if resp.on_hover_text(&name).clicked() {
+                        act(app, cmd, json!({"style": name}));
+                        ui.close();
+                    }
+                    if i % 7 == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// A style's gallery thumbnail: a 5x5 table (header row, banded rows) painted cell by cell from

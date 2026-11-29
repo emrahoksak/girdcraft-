@@ -2,6 +2,7 @@ use super::{
     CellRef, EngineError, Json, LineInfo, RangeRef, Result, Session, bad, bool_param, col_param, data_target, edit, json, outline, parse_lines,
     str_param, target_sheet,
 };
+use gridcraft_core::col_to_letters;
 
 // ---------------------------------------------------------------- outline
 
@@ -41,10 +42,12 @@ pub(super) fn group(s: &mut Session, p: &Json, on: bool) -> Result<Json> {
     edit(s, |cx| {
         let sh = cx.sheet_mut(si)?;
         let before = outline::summary_before(sh, rows);
+        // A row without an entry stays as it is shown: hidden when rows are hidden by default.
+        let blank = if rows { sh.blank_row_info() } else { LineInfo::default() };
         let map = if rows { &mut sh.rows } else { &mut sh.cols };
         let b = b.min(a.saturating_add(1_048_575));
         for i in a..=b {
-            let e = map.entry(i).or_default();
+            let e = map.entry(i).or_insert(blank);
             e.outline = if on { (e.outline + 1).min(outline::MAX_LEVEL) } else { e.outline.saturating_sub(1) };
             if !on && e.outline == 0 {
                 e.hidden = false;
@@ -215,7 +218,24 @@ pub(super) fn outline_settings(s: &mut Session, p: &Json) -> Result<Json> {
 pub(super) fn subtotal(s: &mut Session, p: &Json) -> Result<Json> {
     let (sheet, r) = data_target(s, p, "data.subtotal")?;
     let header = bool_param(p, "header").unwrap_or(true);
+    // A header row and nothing under it has no group to total. Excel refuses it and leaves the
+    // sheet as it was; inserting rows here would subtotal the header and move everything below
+    // (#4263).
+    if r.start.row + u32::from(header) > r.end.row {
+        return Err(bad("data.subtotal", "there are no rows of data below the header row to subtotal; nothing was changed"));
+    }
+    // Inserting summary rows inside an Excel table would write over its data columns and break
+    // totals referenced from outside by structured references, so Excel refuses it.
+    if s.doc()?.wb.sheet(sheet).is_some_and(|sh| sh.tables.iter().any(|t| t.range.intersects(&r))) {
+        return Err(bad("data.subtotal", "a range that holds an Excel table can't be subtotaled; convert the table to a range first"));
+    }
     let group_col = col_param(p.get("groupBy"), r.start.col).unwrap_or(r.start.col);
+    // The group-by column, and every column the totals are taken over, must lie in the source
+    // range: a subtotal reaching outside it would write over cells that aren't part of the data
+    // (#3948).
+    if !(r.start.col..=r.end.col).contains(&group_col) {
+        return Err(bad("data.subtotal", format!("the group-by column {} is outside the source range", col_to_letters(group_col))));
+    }
     let func = str_param(p, "function").unwrap_or("sum");
     let code = match func {
         "count" => 3,
@@ -230,6 +250,9 @@ pub(super) fn subtotal(s: &mut Session, p: &Json) -> Result<Json> {
         .and_then(Json::as_array)
         .map(|a| a.iter().filter_map(|c| col_param(Some(c), r.start.col)).collect())
         .unwrap_or_else(|| vec![r.end.col]);
+    if let Some(c) = cols.iter().find(|c| !(r.start.col..=r.end.col).contains(*c)) {
+        return Err(bad("data.subtotal", format!("the column {} to total is outside the source range", col_to_letters(*c))));
+    }
     let label = match func {
         "count" => "Count",
         "average" => "Average",
@@ -241,6 +264,10 @@ pub(super) fn subtotal(s: &mut Session, p: &Json) -> Result<Json> {
     // Group boundaries (header in the first row).
     let d = s.doc()?;
     let sh = d.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
+    // Rows the active filter hides (manual hidden rows are not filter rows). A group all of
+    // whose rows are among them gets no subtotal row, as in Excel (#4265); a filter without
+    // criteria hides nothing, so it skips none.
+    let filter_hidden = crate::cmd::edit::filtered_rows(sh, r);
     let mut groups: Vec<(u32, u32, String)> = Vec::new();
     let first = r.start.row + u32::from(header);
     let mut start = first;
@@ -260,6 +287,10 @@ pub(super) fn subtotal(s: &mut Session, p: &Json) -> Result<Json> {
     // Insert a total row after each group, bottom-up so indices stay valid.
     let mut inserted = 0;
     for (g0, g1, name) in groups.iter().rev() {
+        // A group the filter hides entirely contributes no visible summary.
+        if (*g0..=*g1).all(|row| filter_hidden.contains(&row)) {
+            continue;
+        }
         s.execute("home.insertRows", json!({"sheet": sheet, "rows": format!("{}:{}", g1 + 2, g1 + 2)}))?;
         let row = g1 + 1;
         let lbl = CellRef::new(row, group_col).a1();

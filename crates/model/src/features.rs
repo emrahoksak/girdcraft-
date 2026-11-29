@@ -899,6 +899,9 @@ pub struct Image {
     pub data: std::sync::Arc<Vec<u8>>,
     pub mime: String,
     pub alt: String,
+    /// The macro assigned to the picture (`<xdr:pic macro="…">`), kept on .xlsm round trips.
+    #[serde(default)]
+    pub macro_: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1288,6 +1291,10 @@ pub struct ShapeFormat {
     pub anchor: Option<ShapeTextAnchor>,
     /// Paragraphs run right to left (`a:pPr rtl`).
     pub rtl: bool,
+    /// The cell the text is linked to (`xdr:sp textlink="Sheet1!A1"`); empty for literal text.
+    /// The link is not evaluated: `Shape::text` keeps the cell text the file cached.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub textlink: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

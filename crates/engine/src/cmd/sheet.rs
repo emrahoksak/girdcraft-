@@ -8,8 +8,8 @@ use gridcraft_model::{Anchor, AnchorMode, PivotDataCell, PivotLookup, Sheet, Vis
 use serde_json::{Value as Json, json};
 
 use super::{
-    CommandSpec, Ctx, EngineError, PROTECTED, Result, Session, bad, bool_param, cell_param_on, cmd, edit, has_clipboard, has_doc, ok, parse_lines,
-    str_param, target_range, target_sheet, u32_param,
+    CommandSpec, Ctx, EngineError, PART_OF_ARRAY, PROTECTED, Result, Session, bad, bool_param, cell_param_on, cmd, edit, has_clipboard, has_doc,
+    legacy_array_at, ok, parse_lines, str_param, target_range, target_sheet, u32_param,
 };
 
 mod tabs;
@@ -32,11 +32,15 @@ pub fn specs() -> Vec<CommandSpec> {
             p,
             Axis::Cols
         )),
-        cmd!("home.deleteRows", "Delete Sheet Rows", ["Home", "Cells", "Delete"], Some("Cmd+-"), "{rows?}", has_doc, |s, p| delete_lines(
-            s,
-            p,
-            Axis::Rows
-        )),
+        cmd!(
+            "home.deleteRows",
+            "Delete Sheet Rows",
+            ["Home", "Cells", "Delete"],
+            Some("Cmd+-"),
+            "{rows?, includeFiltered?: bool}: skip rows hidden by a filter unless includeFiltered is true",
+            has_doc,
+            |s, p| delete_lines(s, p, Axis::Rows)
+        ),
         cmd!("home.deleteColumns", "Delete Sheet Columns", ["Home", "Cells", "Delete"], None, "{cols?}", has_doc, |s, p| delete_lines(
             s,
             p,
@@ -253,7 +257,13 @@ pub(super) fn rewrite(cx: &mut Ctx, target: &str, e: &Edit) -> Result<()> {
 /// [`rewrite`] for several edits applied in order, parsing each reference once.
 fn rewrite_many(cx: &mut Ctx, target: &str, edits: &[Edit]) -> Result<()> {
     cx.edits.extend(edits.iter().map(|e| (target.to_string(), e.clone())));
-    super::edit::rewrite_all_formulas_many(&mut cx.wb, target, edits)
+    super::edit::rewrite_all_formulas_many(&mut cx.wb, target, edits)?;
+    // Scenario changing cells are addresses in a hidden name: they follow the same edit, and a
+    // scenario whose cells are all gone goes away with them (#3853).
+    for e in edits {
+        super::whatif::shift_scenarios(&mut cx.wb, target, e);
+    }
+    Ok(())
 }
 
 /// Inserting or deleting cells moves the copied block away from the stored source range, so, like
@@ -349,15 +359,117 @@ fn delete_areas(s: &Session, p: &Json, axis: Axis) -> Result<Vec<(u32, u32)>> {
             _ => merged.push((a, b)),
         }
     }
+    if axis == Axis::Rows
+        && !bool_param(p, "includeFiltered").unwrap_or(false)
+        && let Some(sheet) = s.doc()?.wb.sheet(target_sheet(s, p)?)
+    {
+        merged = merged.into_iter().flat_map(|(first, last)| visible_delete_runs(sheet, first, last)).collect();
+    }
     Ok(merged.into_iter().rev().map(|(a, b)| (a, b - a + 1)).collect())
 }
 
+/// Split row deletion around the same filter-hidden rows the Clear commands preserve.
+fn visible_delete_runs(sheet: &Sheet, first: u32, last: u32) -> Vec<(u32, u32)> {
+    let mut runs = Vec::new();
+    let mut start = first;
+    for row in super::edit::filtered_rows(sheet, RangeRef::rows(first, last)) {
+        if start < row {
+            runs.push((start, row - 1));
+        }
+        start = row + 1;
+    }
+    if start <= last {
+        runs.push((start, last));
+    }
+    runs
+}
+
+fn invalidate_deleted_table_columns(cx: &mut Ctx, sheet: usize, at: u32, count: u32) {
+    let deleted: Vec<(String, String)> = cx
+        .wb
+        .sheet(sheet)
+        .into_iter()
+        .flat_map(|sh| sh.tables.iter())
+        .flat_map(|table| {
+            let start = at.max(table.range.start.col);
+            let end = at.saturating_add(count).min(table.range.end.col.saturating_add(1));
+            (start..end)
+                .filter_map(|col| table.columns.get((col - table.range.start.col) as usize).map(|column| (table.name.clone(), column.name.clone())))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if deleted.is_empty() {
+        return;
+    }
+
+    let invalidate = |expr: gridcraft_formula::Expr| {
+        expr.map(&mut |node| match node {
+            gridcraft_formula::Expr::Struct(mut reference) => {
+                if let Some(name) = &reference.col_start
+                    && deleted.iter().any(|(table, column)| reference.table.eq_ignore_ascii_case(table) && name.eq_ignore_ascii_case(column))
+                {
+                    reference.col_start = Some("#REF!".into());
+                }
+                if let Some(name) = &reference.col_end
+                    && deleted.iter().any(|(table, column)| reference.table.eq_ignore_ascii_case(table) && name.eq_ignore_ascii_case(column))
+                {
+                    reference.col_end = Some("#REF!".into());
+                }
+                gridcraft_formula::Expr::Struct(reference)
+            }
+            other => other,
+        })
+    };
+
+    for name in &mut cx.wb.names {
+        if let Ok(expr) = gridcraft_formula::parse_name(&name.formula) {
+            name.formula = gridcraft_formula::print(&invalidate(expr));
+        }
+    }
+    for si in 0..cx.wb.sheets.len() {
+        let Some(sh) = cx.wb.sheet_mut(si) else { continue };
+        for table in &mut sh.tables {
+            for column in &mut table.columns {
+                if let Some(formula) = &mut column.formula
+                    && let Ok(expr) = gridcraft_formula::parse_name(formula)
+                {
+                    *formula = gridcraft_formula::print(&invalidate(expr));
+                }
+            }
+        }
+        let formulas: Vec<_> = sh.cells.iter().filter_map(|(cell, value)| value.formula.clone().map(|formula| (cell, formula))).collect();
+        for (cell, formula) in formulas {
+            let Some(expr) = formula.expr() else { continue };
+            let rewritten = invalidate(expr);
+            if let Some(value) = sh.cells.get_mut(cell) {
+                value.formula = Some(std::sync::Arc::new(gridcraft_model::Formula {
+                    array: formula.array,
+                    dynamic: formula.dynamic,
+                    ..gridcraft_model::Formula::from_expr(rewritten)
+                }));
+            }
+        }
+    }
+}
 fn delete_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
     let areas = delete_areas(s, p, axis)?;
+    if areas.is_empty() {
+        return Ok(Json::Null);
+    }
     for &(at, count) in &areas {
         check_lines_protection(s, p, axis, at, count, false)?;
     }
     let sheet = target_sheet(s, p)?;
+    // Like Excel, deleting whole rows never takes a table's header row without the whole table:
+    // otherwise its first record would become the header and leave the table's data (#3753).
+    if axis == Axis::Rows
+        && let Some(sh) = s.doc()?.wb.sheet(sheet)
+    {
+        for &(at, count) in &areas {
+            let range = RangeRef::rows(at, at.saturating_add(count.saturating_sub(1)).min(MAX_ROWS - 1));
+            check_table_shift(sh, &Edit::DeleteCells { axis, range })?;
+        }
+    }
     let out = edit(s, |cx| {
         let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
         cx.protection_checked = true;
@@ -372,6 +484,13 @@ fn delete_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
             // Last area first, so the earlier ones keep their positions.
             for &(at, count) in &areas {
                 shift_sheet_features(sh, axis, at, count, false);
+            }
+        }
+        // Structured references to the deleted table columns become #REF!, so recreating a column
+        // with the same name never reconnects them to new data (#3754).
+        if axis == Axis::Cols {
+            for &(at, count) in &areas {
+                invalidate_deleted_table_columns(cx, sheet, at, count);
             }
         }
         let edits: Vec<Edit> = areas.iter().map(|&(at, count)| Edit::Delete { axis, at, count }).collect();
@@ -519,6 +638,7 @@ fn insert_cells(s: &mut Session, p: &Json) -> Result<Json> {
     let sheet = target_sheet(s, p)?;
     if let Some(sh) = s.doc()?.wb.sheet(sheet) {
         check_table_shift(sh, &e)?;
+        check_array_shift(sh, &e)?;
         // Refuse to push data off the sheet: cells in the last `width`/`height` positions would be dropped.
         let doomed = if shift == "right" {
             RangeRef::new(CellRef::new(r.start.row, r.start.col.max(MAX_COLS.saturating_sub(r.width()))), CellRef::new(r.end.row, MAX_COLS - 1))
@@ -550,15 +670,20 @@ fn insert_cells(s: &mut Session, p: &Json) -> Result<Json> {
 fn delete_cells(s: &mut Session, p: &Json) -> Result<Json> {
     let shift = str_param(p, "shift").unwrap_or("up");
     let r = target_range(s, p)?;
+    let sheet = target_sheet(s, p)?;
     match shift {
-        "row" | "entireRow" => return delete_lines(s, &json!({"rows": format!("{}:{}", r.start.row + 1, r.end.row + 1)}), Axis::Rows),
-        "column" | "entireColumn" => return delete_lines(s, &json!({"cols": RangeRef::cols(r.start.col, r.end.col).a1()}), Axis::Cols),
+        "row" | "entireRow" => {
+            return delete_lines(s, &json!({"rows": format!("{}:{}", r.start.row + 1, r.end.row + 1), "sheet": sheet}), Axis::Rows);
+        }
+        "column" | "entireColumn" => {
+            return delete_lines(s, &json!({"cols": RangeRef::cols(r.start.col, r.end.col).a1(), "sheet": sheet}), Axis::Cols);
+        }
         _ => {}
     }
     let e = Edit::DeleteCells { axis: if shift == "left" { Axis::Cols } else { Axis::Rows }, range: r };
-    let sheet = target_sheet(s, p)?;
     if let Some(sh) = s.doc()?.wb.sheet(sheet) {
         check_table_shift(sh, &e)?;
+        check_array_shift(sh, &e)?;
     }
     let left = shift == "left";
     let out = edit(s, |cx| {
@@ -604,8 +729,13 @@ fn insert_copied_cells(s: &mut Session, p: &Json) -> Result<Json> {
     if cut && !rows && !cols {
         return Err(EngineError::Other("Insert Cut Cells works on whole rows or columns; cut whole rows or columns, or use Paste.".into()));
     }
+    let source_sheet = if cut {
+        Some(clip.live_sheet(&d.wb).ok_or_else(|| EngineError::Other("The cut cells' sheet no longer exists.".into()))?)
+    } else {
+        None
+    };
     // A moved block can't be inserted inside itself.
-    if cut && clip.sheet == sheet {
+    if source_sheet == Some(sheet) {
         let inside = if rows { at.row > sel.start.row && at.row <= sel.end.row } else { at.col > sel.start.col && at.col <= sel.end.col };
         if inside {
             return Err(EngineError::Other("The cut rows or columns can't be inserted inside themselves.".into()));
@@ -615,7 +745,7 @@ fn insert_copied_cells(s: &mut Session, p: &Json) -> Result<Json> {
     let before = (d.wb.clone(), d.selection.clone());
     // Inside an undo group the nested steps add no undo entries of their own.
     let nested_entries = !s.in_group(d.uid);
-    let result = insert_copied_steps(s, &clip, sheet, at, shift, cut);
+    let result = insert_copied_steps(s, &clip, sheet, at, shift, source_sheet);
     let d = s.doc_mut()?;
     // The nested steps collapse into this command's single undo step.
     if nested_entries {
@@ -640,7 +770,9 @@ fn insert_copied_cells(s: &mut Session, p: &Json) -> Result<Json> {
     }
 }
 
-fn insert_copied_steps(s: &mut Session, clip: &crate::Clipboard, sheet: usize, at: CellRef, shift: &str, cut: bool) -> Result<(RangeRef, Json)> {
+fn insert_copied_steps(
+    s: &mut Session, clip: &crate::Clipboard, sheet: usize, at: CellRef, shift: &str, source_sheet: Option<usize>,
+) -> Result<(RangeRef, Json)> {
     let sel = clip.selected;
     let rows = sel.is_full_rows();
     let cols = sel.is_full_cols();
@@ -670,8 +802,9 @@ fn insert_copied_steps(s: &mut Session, clip: &crate::Clipboard, sheet: usize, a
     // Inserting ended copy mode; bring the clipboard back for the paste. A cut reads the live
     // workbook, so it follows the source if the insert pushed it along.
     let mut clip = clip.clone();
-    if cut {
-        let pushed = clip.sheet == sheet && if rows { sel.start.row >= at.row } else { sel.start.col >= at.col };
+    if let Some(source_sheet) = source_sheet {
+        clip.sheet = source_sheet;
+        let pushed = source_sheet == sheet && if rows { sel.start.row >= at.row } else { sel.start.col >= at.col };
         if pushed {
             let (dr, dc) = if rows { (inserted.height() as i64, 0) } else { (0, inserted.width() as i64) };
             clip.range = RangeRef::new(clip.range.start.offset_clamped(dr, dc), clip.range.end.offset_clamped(dr, dc));
@@ -682,14 +815,15 @@ fn insert_copied_steps(s: &mut Session, clip: &crate::Clipboard, sheet: usize, a
     let source_lines = clip.selected;
     s.clipboard = Some(clip.clone());
     let out = s.execute("edit.pasteSpecial", json!({"what": "all", "at": paste_at.a1(), "sheet": sheet}))?;
-    if !cut {
+    if source_sheet.is_none() {
         return Ok((inserted, out));
     }
     // Close the gap the moved lines left behind.
     let (removed, before_dest) = if rows {
         s.execute(
             "home.deleteRows",
-            json!({"rows": format!("{}:{}", source_lines.start.row as u64 + 1, source_lines.end.row as u64 + 1), "sheet": clip.sheet}),
+            // Whole-row cut moved hidden rows too, so there must be no copies in the old location.
+            json!({"rows": format!("{}:{}", source_lines.start.row as u64 + 1, source_lines.end.row as u64 + 1), "sheet": clip.sheet, "includeFiltered": true}),
         )?;
         (source_lines.height(), clip.sheet == sheet && source_lines.start.row < inserted.start.row)
     } else {
@@ -851,7 +985,29 @@ pub(super) fn shift_cell_features(sh: &mut Sheet, e: &Edit) {
         {
             shift_table_columns(t, range.start.col, range.width(), matches!(e, Edit::InsertCells { .. }));
         }
-        t.range = map_range(t.range, e).unwrap_or_default();
+        // A row edit that removes the totals row itself turns the totals off: keeping the flag
+        // would read the table's last data record as the total.
+        let totals_gone = t.totals_row
+            && matches!(e, Edit::DeleteCells { axis: Axis::Rows, .. } | Edit::InsertCells { axis: Axis::Rows, .. })
+            && map_range(RangeRef::cell(CellRef::new(t.range.end.row, t.range.start.col)), e).is_none();
+        let mapped = map_range(t.range, e);
+        // Excel keeps a blank data row between header and totals when all data rows are deleted:
+        // a totals table never shrinks to just its header and totals row (#3752).
+        let keep_a_data_row = t.totals_row
+            && t.range.height() >= 3
+            && matches!(e, Edit::DeleteCells { axis: Axis::Rows, .. })
+            && mapped.is_some_and(|r| r.height() < 3);
+        t.range = mapped.unwrap_or_default();
+        if keep_a_data_row {
+            t.range.end.row = t.range.start.row + 1;
+        }
+        if totals_gone {
+            t.totals_row = false;
+            for c in &mut t.columns {
+                c.totals = gridcraft_model::TotalsFn::None;
+                c.totals_label = None;
+            }
+        }
     }
     sh.tables.retain(|t| t.range != RangeRef::default() && !t.columns.is_empty());
     if let Some(af) = sh.autofilter.as_mut() {
@@ -937,6 +1093,27 @@ pub(crate) fn check_table_shift(sh: &Sheet, e: &Edit) -> Result<()> {
         };
         if !ok {
             return Err(EngineError::Other("This operation isn't allowed: it would shift cells in a table on your worksheet.".into()));
+        }
+    }
+    Ok(())
+}
+
+/// Like Excel, Insert/Delete Cells never takes part of a multi-cell array: the edited range must
+/// hold every cell of an array it touches, or none of it ("You can't change part of an array.").
+pub(crate) fn check_array_shift(sh: &Sheet, e: &Edit) -> Result<()> {
+    let r = match *e {
+        Edit::InsertCells { range, .. } | Edit::DeleteCells { range, .. } => range,
+        _ => return Ok(()),
+    };
+    // The arrays calc keeps a spill for (their anchor may lie outside the edited range), plus the
+    // array formulas across the range itself, for the ones a merge or another cell keeps from
+    // spilling.
+    let tracked = sh.spill_ranges.keys().filter_map(|&a| legacy_array_at(sh, a));
+    let anchored_in =
+        sh.cells.iter_range(r).filter_map(|(c, cell)| cell.formula.as_ref().and_then(|f| f.array).filter(|a| a.start == c && !a.is_single()));
+    for a in tracked.chain(anchored_in) {
+        if r.intersects(&a) && !r.contains_range(&a) {
+            return Err(EngineError::Other(PART_OF_ARRAY.into()));
         }
     }
     Ok(())

@@ -16,7 +16,7 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
         .map(|t| t.data_range().map_or(t.range, |body| RangeRef::new(t.range.start, body.end)))
         .or_else(|| sh.autofilter.as_ref().map(|af| af.range));
     let Some(sort_range) = sort_range else {
-        app.grid.filter_menu = None;
+        app.grid.close_filter_menu();
         return;
     };
     let _ = geo;
@@ -34,12 +34,19 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
     let enter = !on_button && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     let mut close = false;
     if !was_open {
-        app.grid.filter_search.clear();
-        app.grid.filter_matches = None;
+        app.grid.clear_filter_menu_state();
     }
     let mut filter_matches = app.grid.filter_matches.take();
-    let mut checks =
-        app.grid.filter_checks.take().filter(|_| was_open).unwrap_or_else(|| gridcraft_engine::cmd::data::filter_choices_in(&wb, si, col, name));
+    let mut checks = app.grid.filter_checks.take().unwrap_or_else(|| {
+        let criteria = table.map(|t| t.filter.as_slice()).or_else(|| sh.autofilter.as_ref().map(|af| af.criteria.as_slice()));
+        let has_criterion = col.checked_sub(sort_range.start.col).is_some_and(|offset| {
+            criteria.is_some_and(|criteria| criteria.iter().any(|(column, _)| *column == offset))
+        });
+        let checks = gridcraft_engine::cmd::data::filter_choices_in(&wb, si, col, name);
+        app.grid.filter_narrow_search = !has_criterion;
+        app.grid.filter_checked_count = checks.iter().filter(|choice| choice.checked).count();
+        checks
+    });
     let area = egui::Area::new(field_id).fixed_pos(at + vec2(-180.0, 10.0)).order(egui::Order::Foreground);
     let response = area.show(ui.ctx(), |ui| {
         crate::widgets::context_frame(ui).show(ui, |ui| {
@@ -51,7 +58,10 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
             let descending = context_item(ui, Icon::SortDesc, lang.tr("Sort Z to A"));
             for (response, cmd) in [(&ascending, "data.sortAscending"), (&descending, "data.sortDescending")] {
                 if response.clicked() {
-                    app.run_or_alert(cmd, json!({"column": column, "range": sort_range.a1(), "header": true}));
+                    // `filter` sorts the AutoFilter range with its header row fixed, as Excel's
+                    // drop-down does; without it the sort followed the cursor and guessed the
+                    // header (#3544).
+                    app.run_or_alert(cmd, json!({"column": column, "filter": true}));
                     close = true;
                 }
             }
@@ -63,6 +73,10 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
             }
             if field.changed() {
                 let needle = app.grid.filter_search.trim().to_lowercase();
+                if app.grid.filter_narrow_search && app.grid.filter_edited_search.as_ref().is_some_and(|edited| *edited != needle) {
+                    app.grid.filter_narrow_search = false;
+                    app.grid.filter_edited_search = None;
+                }
                 filter_matches = (!needle.is_empty()).then(|| {
                     checks
                         .iter()
@@ -74,18 +88,18 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
             let matching = filter_matches.as_deref();
             let count = matching.map_or(checks.len(), <[usize]>::len);
             let index = |i| matching.map_or(i, |entries| entries[i]);
-            let checked = (0..count).filter(|&i| checks[index(i)].checked).count();
-            let mut all = checked == count;
+            let checked_before = matching.map_or(app.grid.filter_checked_count, |entries| entries.iter().filter(|&&i| checks[i].checked).count());
+            let mut checked = checked_before;
+            let mut all = count > 0 && checked == count;
             let label = if matching.is_none() { "(Select All)" } else { "(Select All Search Results)" };
-            let mut any = checked > 0;
-            if ui.checkbox(&mut all, lang.tr(label)).changed() {
+            let mut edited = ui.add_enabled(count > 0, egui::Checkbox::new(&mut all, lang.tr(label))).changed();
+            if edited {
                 for i in 0..count {
                     checks[index(i)].checked = all;
                 }
-                any = all && count > 0;
+                checked = if all { count } else { 0 };
             }
             let row_height = 22.0;
-            let mut changed = false;
             let mut list = egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]);
             if field.changed() {
                 list = list.vertical_scroll_offset(0.0);
@@ -96,12 +110,27 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
                 for i in visible {
                     let c = &mut checks[index(i)];
                     let label = filter_choice_label(lang, c.value.is_none(), &c.label);
-                    changed |= ui.add_sized(size, egui::Checkbox::new(&mut c.checked, label)).changed();
+                    let before = c.checked;
+                    if ui.add_sized(size, egui::Checkbox::new(&mut c.checked, label)).changed() {
+                        checked = checked - usize::from(before) + usize::from(c.checked);
+                        edited = true;
+                    }
                 }
             });
-            if changed {
-                any = (0..count).any(|i| checks[index(i)].checked);
+            if edited {
+                app.grid.filter_checked_count = app.grid.filter_checked_count - checked_before + checked;
+                if app.grid.filter_narrow_search {
+                    if matching.is_none() {
+                        app.grid.filter_narrow_search = false;
+                    } else if app.grid.filter_checked_count < checks.len() {
+                        app.grid.filter_edited_search = Some(app.grid.filter_search.trim().to_lowercase());
+                    } else {
+                        app.grid.filter_edited_search = None;
+                    }
+                }
             }
+            let narrow = app.grid.filter_narrow_search && matching.is_some();
+            let any = if narrow { checked > 0 } else { app.grid.filter_checked_count > 0 };
             ui.separator();
             ui.horizontal(|ui| {
                 let clear = ui.button(lang.tr("Clear Filter"));
@@ -112,13 +141,10 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
                 let apply = ui.add_enabled(any, egui::Button::new(lang.tr("Apply")));
                 app.grid.filter_buttons = vec![ascending.id, descending.id, clear.id, apply.id];
                 if apply.clicked() || (enter && any) {
-                    // Preserve choices excluded by another column, but apply only the current
-                    // search matches amongst the remaining choices.
-                    if let Some(matching) = matching {
-                        let mut matches = matching.iter().copied().peekable();
-                        for (i, c) in checks.iter_mut().enumerate() {
-                            c.checked &= matches.next_if_eq(&i).is_some();
-                        }
+                    // The typed identities preserve hidden choices from other columns. An active
+                    // filter or edited scope also retains the choices outside the current search.
+                    if narrow && let Some(matching) = matching {
+                        keep_filter_search_choices(&mut checks, matching);
                     }
                     let selection = gridcraft_engine::cmd::data::filter_choices_selection_in(&wb, si, col, name, &checks);
                     let selected: Vec<_> = selection.iter().map(|c| (c, c.checked)).collect();
@@ -130,13 +156,17 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
         });
     });
     if close || popup_dismissed(&response.response, was_open) {
-        app.grid.filter_search.clear();
-        app.grid.filter_matches = None;
-        app.grid.filter_buttons.clear();
-        app.grid.filter_menu = None;
+        app.grid.close_filter_menu();
     } else {
         app.grid.filter_checks = Some(checks);
         app.grid.filter_matches = filter_matches;
+    }
+}
+
+fn keep_filter_search_choices(checks: &mut [gridcraft_engine::cmd::data::FilterChoice], matching: &[usize]) {
+    let mut matches = matching.iter().copied().peekable();
+    for (i, choice) in checks.iter_mut().enumerate() {
+        choice.checked &= matches.next_if_eq(&i).is_some();
     }
 }
 
@@ -254,6 +284,11 @@ fn cell_menu_items(app: &mut SheetApp, ui: &mut egui::Ui) {
             run_cell_action(app, ui, "data.reapply");
         }
     });
+    if let Some(name) = crate::pivot_pane::active_pivot(app)
+        && context_choice(ui, Icon::Redo, "Refresh")
+    {
+        app.run_or_alert("pivot.refresh", json!({"pivot": name}));
+    }
     if show_details_offered(app) && context_choice(ui, Icon::PivotTable, "Show Details") {
         run_cell_action(app, ui, "pivot.showDetails");
     }

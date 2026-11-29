@@ -731,6 +731,40 @@ fn dates_sort_after_logicals_and_errors() {
     assert_eq!(labels[..4], ["NA", "TRUE", "#DIV/0!", "46037"]);
 }
 
+/// #3737: renaming the source table keeps a table-backed PivotTable working, before and after an
+/// XLSX round trip.
+#[test]
+fn source_follows_a_renamed_table() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Amount"], ["East", 10], ["West", 20]]})).unwrap();
+    s.execute("insert.table", json!({"range": "A1:B3", "header": true, "name": "Sales"})).unwrap();
+    s.execute(
+        "insert.pivotTable",
+        json!({"source": "Sales", "destination": "Sheet1!E1", "name": "RegionPivot", "rows": ["Region"], "values": [{"field": "Amount", "func": "sum"}]}),
+    )
+    .unwrap();
+    s.execute("pivot.refresh", json!({"pivot": "RegionPivot"})).unwrap();
+    let source = |s: &Session| s.doc().unwrap().wb.sheet(0).unwrap().pivots[0].source.clone();
+    let total = |s: &Session| s.doc().unwrap().wb.sheet(0).unwrap().value(CellRef::parse("F4").unwrap());
+    s.execute("table.rename", json!({"table": "Sales", "name": "RenamedSales"})).unwrap();
+    assert_eq!(source(&s), "RenamedSales");
+    // Undo restores the old source with the old table name.
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(source(&s), "Sales");
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(source(&s), "RenamedSales");
+    s.execute("cell.set", json!({"cell": "B2", "input": "12"})).unwrap();
+    s.execute("pivot.refresh", json!({"pivot": "RegionPivot"})).unwrap();
+    assert_eq!(total(&s), Value::Number(32.0));
+    // The PivotTable is saved and still resolves after reopening.
+    let wb = (*s.doc().unwrap().wb).clone();
+    let (back, _) = gridcraft_xlsx::read_xlsx(&gridcraft_xlsx::write_xlsx(&wb).unwrap()).unwrap();
+    let pts = &back.sheet(0).unwrap().pivots;
+    assert_eq!(pts.len(), 1);
+    assert!(crate::pivot::resolve_source(&back, &pts[0].source, 0).is_ok(), "{}", pts[0].source);
+}
+
 fn pivot_chart(s: &Session) -> gridcraft_model::Chart {
     s.doc().unwrap().wb.active().unwrap().charts.last().unwrap().clone()
 }
@@ -2086,4 +2120,43 @@ fn renaming_a_defined_name_leaves_a_table_source_on_its_table() {
     s.execute("pivot.refresh", json!({})).unwrap();
     let gt = find_row(&s, "Grand Total").unwrap();
     assert_eq!(val(&s, &CellRef::new(gt, 1).a1()), Value::Number(72.0));
+}
+
+#[test]
+fn saving_before_refresh_preserves_value_field_after_header_rename() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("sheet.rename", json!({"name": "Source"})).unwrap();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Amount"], ["East", 10], ["West", 20]]})).unwrap();
+    s.execute("insert.table", json!({"range": "A1:B3", "header": true, "name": "Sales"})).unwrap();
+    s.execute("home.insertSheet", json!({"name": "Report"})).unwrap();
+    s.execute(
+        "insert.pivotTable",
+        json!({
+            "source": "Sales",
+            "destination": "Report!A1",
+            "name": "RegionPivot",
+            "rows": ["Region"],
+            "values": [{"field": "Amount", "func": "sum"}]
+        }),
+    )
+    .unwrap();
+    s.execute("cell.set", json!({"sheet": "Source", "cell": "B1", "input": "Net"})).unwrap();
+    let before = s.execute("pivot.list", json!({})).unwrap();
+    assert_eq!(before[0]["values"][0]["field"], "Amount");
+
+    let bytes = gridcraft_xlsx::write_xlsx(&s.doc().unwrap().wb).unwrap();
+    let (wb, _) = gridcraft_xlsx::read_xlsx(&bytes).unwrap();
+    let mut s2 = Session::new();
+    s2.add_document(crate::DocState::new(wb, None, "renamed.xlsx".into(), crate::Trust::Local));
+
+    let reopened = s2.execute("pivot.list", json!({})).unwrap();
+    assert_eq!(reopened[0]["values"].as_array().map(Vec::len), Some(1), "reopened pivot.list: {reopened}");
+    assert_eq!(reopened[0]["values"][0]["field"], "Amount");
+
+    s2.execute("cell.set", json!({"sheet": "Source", "cell": "B1", "input": "Amount"})).unwrap();
+    s2.execute("cell.set", json!({"sheet": "Source", "cell": "B2", "input": "12"})).unwrap();
+    s2.execute("pivot.refresh", json!({"pivot": "RegionPivot"})).unwrap();
+    let report = s2.execute("sheet.read", json!({"sheet": "Report", "range": "A1:B4"})).unwrap();
+    assert_eq!(report["values"][3][1], json!(32.0), "report: {report}");
 }

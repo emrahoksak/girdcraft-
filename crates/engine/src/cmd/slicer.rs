@@ -98,6 +98,20 @@ fn reapply_slicer(wb: &mut Workbook, sheet: usize, id: u32) {
     super::data::apply_filter(wb, sheet);
 }
 
+fn clear_slicer_filter(wb: &mut Workbook, sheet: usize, id: u32) {
+    let Some((range, column, values)) = wb.sheet(sheet).and_then(|sh| {
+        let slicer = sh.slicers.iter().find(|s| s.id == id)?;
+        let values = slicer.selected.clone()?;
+        let table = sh.tables.iter().find(|t| t.name.eq_ignore_ascii_case(&slicer.table))?;
+        Some((table.range, table.column_index(&slicer.column)? as u32, values))
+    }) else {
+        return;
+    };
+    let identities = values.iter().map(|v| super::data::slicer_identity_token(v)).collect();
+    let criterion = FilterCriterion::Values { values, blanks: false, identities };
+    super::data::clear_matching_autofilter_column(wb, sheet, range, column, &criterion);
+}
+
 fn insert_slicer(s: &mut Session, p: &Json) -> Result<Json> {
     // A table named by `table` is found on any sheet, as the other table commands find it, and the slicer goes on that
     // table's sheet. Looked up on the active sheet only, a named table on another sheet gave "Select a cell inside a
@@ -211,10 +225,16 @@ fn slicer_toggle(s: &mut Session, p: &Json) -> Result<Json> {
         }
     };
     edit(s, |cx| {
+        let clear = new_selected.is_none();
+        if clear {
+            clear_slicer_filter(&mut cx.wb, sheet, id);
+        }
         if let Some(sl) = cx.sheet_mut(sheet)?.slicers.get_mut(idx) {
             sl.selected = new_selected;
         }
-        reapply_slicer(&mut cx.wb, sheet, id);
+        if !clear {
+            reapply_slicer(&mut cx.wb, sheet, id);
+        }
         cx.structural = true;
         Ok(Json::Null)
     })
@@ -224,34 +244,22 @@ fn slicer_select_all(s: &mut Session, p: &Json) -> Result<Json> {
     let (idx, id) = find_slicer(s, p)?;
     let sheet = s.doc()?.wb.active_sheet();
     edit(s, |cx| {
+        clear_slicer_filter(&mut cx.wb, sheet, id);
         if let Some(sl) = cx.sheet_mut(sheet)?.slicers.get_mut(idx) {
             sl.selected = None;
         }
-        reapply_slicer(&mut cx.wb, sheet, id);
         cx.structural = true;
         Ok(Json::Null)
     })
 }
 
 fn slicer_delete(s: &mut Session, p: &Json) -> Result<Json> {
-    let (idx, id) = find_slicer(s, p)?;
+    let (_, id) = find_slicer(s, p)?;
     let sheet = s.doc()?.wb.active_sheet();
-    // Absolute column of the slicer, so its filter criterion can be removed too.
-    let abs_col = s.doc().ok().and_then(|d| {
-        let sh = d.wb.active()?;
-        let sl = sh.slicers.get(idx)?;
-        let t = sh.tables.iter().find(|t| t.name.eq_ignore_ascii_case(&sl.table))?;
-        let ci = t.column_index(&sl.column)?;
-        Some(t.range.start.col + ci as u32)
-    });
     edit(s, |cx| {
+        clear_slicer_filter(&mut cx.wb, sheet, id);
         let sh = cx.sheet_mut(sheet)?;
         sh.slicers.retain(|x| x.id != id);
-        if let (Some(abs), Some(af)) = (abs_col, sh.autofilter.as_mut()) {
-            let off = abs.saturating_sub(af.range.start.col);
-            af.criteria.retain(|(o, _)| *o != off);
-        }
-        super::data::apply_filter(&mut cx.wb, sheet);
         cx.structural = true;
         Ok(Json::Null)
     })

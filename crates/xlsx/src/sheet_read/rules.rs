@@ -1,5 +1,5 @@
 use super::{
-    CfOperator, CfRule, CfValueKind, CondFormat, Ctx, El, ErrorStyle, MAX_COND_CELLS, RangeRef, Sheet, Style, Validation, ValidationKind, from_file,
+    CfOperator, CfRule, CfValueKind, CondFormat, Ctx, El, ErrorStyle, MAX_COND_RANGES, RangeRef, Sheet, Style, Validation, ValidationKind, from_file,
     parse_sqref, read_color,
 };
 
@@ -46,14 +46,13 @@ fn cfvos(e: &El) -> Vec<CfValueKind> {
 }
 
 /// One `conditionalFormatting` block. Every rule keeps its own copy of the block's ranges, so
-/// `kept_cells` counts the range cells the sheet's retained rules hold so far, across blocks; a
-/// rule that would take it past [`MAX_COND_CELLS`] is dropped. Unsupported rules cost nothing.
-pub(super) fn read_cf(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet, kept_cells: &mut u64) {
+/// `ranges_left` is the sheet's remaining budget of kept range entries ([`MAX_COND_RANGES`]); a
+/// rule that would take it past that is dropped. Unsupported rules cost nothing (#3066).
+pub(super) fn read_cf(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet, ranges_left: &mut u64) {
     let ranges = parse_sqref(e.attr("sqref"));
     if ranges.is_empty() {
         return;
     }
-    let block_cells = ranges.iter().map(RangeRef::count).fold(0u64, u64::saturating_add);
     for r in e.kids("cfRule") {
         let style = Box::new(r.attr_u32("dxfId").and_then(|i| cx.dxfs.get(i as usize)).cloned().unwrap_or_default());
         let formulas: Vec<String> = r.kids("formula").map(|f| from_file(f.text.trim())).collect();
@@ -63,7 +62,7 @@ pub(super) fn read_cf(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet, kept_cells: &
         let ty = r.attr("type").unwrap_or("");
         match cf_rule(cx, r, ty, formulas, style) {
             Some(rule) => {
-                if !push_cf(cx, sheet, &ranges, block_cells, r, rule, kept_cells) {
+                if !push_cf(cx, sheet, &ranges, r, rule, ranges_left) {
                     break;
                 }
                 if let Some(id) = ext_id {
@@ -76,13 +75,15 @@ pub(super) fn read_cf(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet, kept_cells: &
     }
 }
 
-fn push_cf(cx: &mut Ctx<'_>, sheet: &mut Sheet, ranges: &[RangeRef], block_cells: u64, r: &El, rule: CfRule, kept_cells: &mut u64) -> bool {
-    let total = kept_cells.saturating_add(block_cells);
-    if total > MAX_COND_CELLS {
-        cx.warn(format!("conditional formats past {MAX_COND_CELLS} kept range cells were dropped"));
+fn push_cf(cx: &mut Ctx<'_>, sheet: &mut Sheet, ranges: &[RangeRef], r: &El, rule: CfRule, ranges_left: &mut u64) -> bool {
+    // A range is a fixed-size entry whatever its area: whole-column rules cost what one-cell
+    // rules do, and evaluation clips statistics to the used range (#3066).
+    let cost = ranges.len() as u64;
+    if cost > *ranges_left {
+        cx.warn(format!("conditional formats past {MAX_COND_RANGES} kept ranges were dropped"));
         return false;
     }
-    *kept_cells = total;
+    *ranges_left -= cost;
     sheet.cond_formats.push(CondFormat {
         ranges: ranges.to_vec(),
         rule,
@@ -158,10 +159,9 @@ fn cf_rule(cx: &Ctx<'_>, r: &El, ty: &str, formulas: Vec<String>, style: Box<Sty
 /// `x14:id` adds no rule, only that bar's solid fill (its other settings are skipped with a
 /// warning). Skipped with a warning (and so lost on save): other data bars, icon sets, colour
 /// scales and the text rules containsText, notContainsText, beginsWith and endsWith.
-pub(super) fn read_x14_cf(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet, kept_cells: &mut u64) {
+pub(super) fn read_x14_cf(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet, ranges_left: &mut u64) {
     for cf in e.kids("conditionalFormatting") {
         let ranges = parse_sqref(cf.child("sqref").map(|s| s.text.as_str()));
-        let block_cells = ranges.iter().map(RangeRef::count).fold(0u64, u64::saturating_add);
         for r in cf.kids("cfRule") {
             let ty = r.attr("type").unwrap_or("");
             let linked = r.attr("id").and_then(|id| cx.cf_ext_ids.iter().find(|(i, _)| i == id.trim())).map(|(_, n)| *n);
@@ -210,7 +210,7 @@ pub(super) fn read_x14_cf(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet, kept_cell
             let style = Box::new(r.child("dxf").map(|x| crate::styles::read_x14_dxf(x, &cx.palette, &cx.num_fmts)).unwrap_or_default());
             let formulas: Vec<String> = r.kids("f").map(|f| from_file(f.text.trim())).collect();
             if let Some(rule) = cf_rule(cx, r, ty, formulas, style)
-                && !push_cf(cx, sheet, &ranges, block_cells, r, rule, kept_cells)
+                && !push_cf(cx, sheet, &ranges, r, rule, ranges_left)
             {
                 break;
             }
@@ -225,11 +225,12 @@ pub(super) fn read_validation(v: &El) -> Option<Validation> {
     if ranges.is_empty() {
         return None;
     }
-    let formula = |n: &str| -> Option<String> {
-        let f = v.child(n)?;
+    let formula_of = |e: &El, n: &str| -> Option<String> {
+        let f = e.child(n)?;
         let t = f.child("f").map(|x| x.text.as_str()).unwrap_or(f.text.as_str()).trim();
         if t.is_empty() { None } else { Some(t.to_string()) }
     };
+    let formula = |n: &str| formula_of(v, n);
     let kind = match v.attr("type").unwrap_or("none") {
         "whole" => ValidationKind::Whole,
         "decimal" => ValidationKind::Decimal,
@@ -241,6 +242,18 @@ pub(super) fn read_validation(v: &El) -> Option<Validation> {
         _ => ValidationKind::Any,
     };
     let mut f1 = formula("formula1").unwrap_or_default();
+    // A list whose source names another sheet is kept behind `mc:AlternateContent` (the
+    // `Requires="x12ac:list"` kind of choice): its `mc:Choice` holds the source as an
+    // `x14:formula1` with the reference in an `xm:f` child (or an `x12ac:list`, whose quoting
+    // the plain `formula1` of the fallback spells the way this model reads lists anyway), and
+    // the `mc:Fallback` the list as older Excel reads it. Either way the rule is saved back as
+    // a plain list (the source stays a formula, `x12ac`'s item quotes aside) (#4496).
+    if f1.is_empty()
+        && let Some(ac) = v.child("AlternateContent")
+    {
+        let branch = |b: &El| -> Option<String> { formula_of(b, "formula1").or_else(|| b.child("dataValidation").and_then(|d| formula_of(d, "formula1"))) };
+        f1 = ac.child("Choice").and_then(&branch).or_else(|| ac.child("Fallback").and_then(&branch)).unwrap_or_default();
+    }
     if kind == ValidationKind::List && !f1.is_empty() && !f1.starts_with('"') {
         f1 = format!("={}", from_file(&f1));
     } else if !f1.starts_with('"') && !f1.is_empty() {

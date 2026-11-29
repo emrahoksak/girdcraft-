@@ -8,13 +8,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use gridcraft_calc::Calc;
+use gridcraft_calc::{Calc, DisplayedPrecision};
 use gridcraft_core::{CellRef, RangeRef, Value};
 use gridcraft_model::{CalcMode, Cell, DefinedName, Sheet, StyleId, Workbook};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
 use super::{CommandSpec, DocState, EngineError, Result, Session, bad, bool_param, cmd, edit, f64_param, has_doc, split_sheet, str_param};
+use super::{SpillReplacement, check_spill_targets};
 
 mod advanced_filter;
 mod consolidate;
@@ -23,7 +24,9 @@ mod scenarios;
 use advanced_filter::advanced_filter;
 #[cfg(test)]
 pub(crate) use advanced_filter::criterion_matches;
+pub(crate) use advanced_filter::{extract_ranges, forget_moved_extracts};
 use consolidate::consolidate;
+pub(crate) use scenarios::shift_scenarios;
 #[cfg(test)]
 pub(crate) use scenarios::{SCENARIO_NAME, load_scenarios};
 use scenarios::{scenario_add, scenario_delete, scenario_list, scenario_show, scenario_summary};
@@ -196,6 +199,7 @@ fn value_json(v: &Value) -> Json {
 pub(crate) struct Trial {
     base: Workbook,
     calc: Calc,
+    precision: Option<DisplayedPrecision>,
 }
 
 impl Trial {
@@ -203,7 +207,8 @@ impl Trial {
         let mut base = (*d.wb).clone();
         // What-if analysis always recalculates, even in manual mode.
         base.calc.mode = CalcMode::Automatic;
-        Trial { base, calc: d.calc.clone() }
+        let precision = base.calc.precision_as_displayed.then(DisplayedPrecision::new);
+        Trial { base, calc: d.calc.clone(), precision }
     }
 
     /// Sets `sets` to constants, recalculates their dependents and reads `reads`.
@@ -211,9 +216,13 @@ impl Trial {
         let mut wb = self.base.clone();
         let mut keys = Vec::with_capacity(sets.len());
         for (si, c, v) in sets {
+            let v = match (&mut self.precision, v) {
+                (Some(prec), Value::Number(n)) => Value::number(prec.round(&wb, *si, *c, *n)),
+                _ => v.clone(),
+            };
             if let Some(sh) = wb.sheet_mut(*si) {
                 let style = sh.style_id(*c);
-                sh.set_cell(*c, Cell { value: v.clone(), formula: None, style, py: None });
+                sh.set_cell(*c, Cell { value: v, formula: None, style, py: None });
                 keys.push((*si, *c));
             }
         }
@@ -333,6 +342,8 @@ fn goal_seek(s: &mut Session, p: &Json) -> Result<Json> {
     if has_formula(csi, chg) || d.wb.sheet(csi).and_then(|sh| sh.cell(chg)).is_some_and(|c| c.py.is_some()) {
         return Err(EngineError::Other("Cell must contain a value.".into()));
     }
+    let changing_sheet = d.wb.sheet(csi).ok_or(EngineError::NoDocument)?;
+    check_spill_targets(changing_sheet, &[RangeRef::cell(chg)], SpillReplacement::Whole)?;
     let x0 = d.wb.sheet(csi).map(|sh| sh.value(chg)).and_then(|v| v.as_f64()).unwrap_or(0.0);
     let (max_iter, tol) = (d.wb.calc.max_iterations, d.wb.calc.max_change);
     let mut trial = Trial::new(d);
@@ -340,15 +351,21 @@ fn goal_seek(s: &mut Session, p: &Json) -> Result<Json> {
         trial.run(&[(csi, chg, Value::number(x))], &[(ssi, set)]).first().and_then(Value::as_f64).map(|v| v - target).unwrap_or(f64::NAN)
     };
     let r = seek(x0, &mut f, max_iter, tol);
+    // With Precision as displayed the trials saw the input rounded, and the commit stores it
+    // rounded: report that value.
+    let x = match trial.precision.as_mut() {
+        Some(prec) => prec.round(&trial.base, csi, chg, r.x),
+        None => r.x,
+    };
     edit(s, |cx| {
         let sh = cx.sheet_mut(csi)?;
         let style = sh.style_id(chg);
-        sh.set_cell(chg, Cell { value: Value::number(r.x), formula: None, style, py: None });
+        sh.set_cell(chg, Cell { value: Value::number(x), formula: None, style, py: None });
         cx.touch(csi, chg);
         Ok(())
     })?;
     let result = s.doc()?.wb.sheet(ssi).map(|sh| sh.value(set)).unwrap_or_default();
-    Ok(json!({"value": r.x, "result": value_json(&result), "iterations": r.iterations, "converged": r.converged}))
+    Ok(json!({"value": x, "result": value_json(&result), "iterations": r.iterations, "converged": r.converged}))
 }
 
 // ---------------------------------------------------------------- data tables
@@ -376,8 +393,21 @@ fn data_table(s: &mut Session, p: &Json) -> Result<Json> {
             return Err(EngineError::Other("Input cell reference is not valid.".into()));
         }
     }
+    // The two-variable table substitutes the row value and then the column value into the same
+    // corner formula, so one shared input cell makes the column value win and the results overwrite
+    // the corner's neighbors with the same number twice. Excel refuses it too.
+    if let (Some((rs, rc)), Some((cs, cc))) = (row_in, col_in)
+        && rs == cs
+        && rc == cc
+    {
+        return Err(EngineError::Other("The row input cell and the column input cell must be different cells.".into()));
+    }
     let d = s.doc()?;
     let sh = d.wb.sheet(si).ok_or(EngineError::NoDocument)?;
+    if sh.merges.iter().any(|m| !m.is_single() && m.intersects(&body)) {
+        return Err(EngineError::Other("Cannot change part of a merged cell.".into()));
+    }
+    check_spill_targets(sh, &[body], SpillReplacement::Whole)?;
     let (r0, c0) = (r.start.row, r.start.col);
     let mut trial = Trial::new(d);
     let mut out: Vec<(CellRef, Value)> = Vec::with_capacity(body.count() as usize);

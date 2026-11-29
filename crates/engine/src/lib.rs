@@ -149,6 +149,14 @@ pub struct Clipboard {
     pub trust: Trust,
 }
 
+impl Clipboard {
+    /// Find the copied sheet in the live workbook by its runtime identity.
+    pub fn live_sheet(&self, workbook: &Workbook) -> Option<usize> {
+        let uid = self.wb.sheet(self.sheet)?.uid.get();
+        workbook.sheets.iter().position(|sheet| sheet.uid.get() == uid)
+    }
+}
+
 /// Whether a document's active content (macros) may run without asking the person first. There
 /// is no default: whoever makes a document says where it came from ([`DocState::new`]), so a new
 /// way of building one from bytes can't come out trusted by omission.
@@ -231,6 +239,11 @@ pub struct DocState {
     /// The Distinct Count PivotTable value fields (sheet, pivot, value) an .xlsx save has already
     /// told the user about (#3336), so only a field not yet disclosed raises the notice again.
     pub distinct_disclosed: Vec<(usize, usize, usize)>,
+    /// The file's modified time and length when its workbook was read (#4388): a `file.open` of
+    /// an already-open path compares this against the file on disk, so a file changed while the
+    /// workbook sat open is re-read instead of served stale. `None` when the workbook came from
+    /// bytes or the file could not be stamped.
+    pub loaded_mtime: Option<(std::time::SystemTime, u64)>,
 }
 
 static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -374,6 +387,7 @@ impl DocState {
             edits: None,
             go_to_recent: vec![],
             distinct_disclosed: vec![],
+            loaded_mtime: None,
         }
     }
     pub fn is_dirty(&self) -> bool {

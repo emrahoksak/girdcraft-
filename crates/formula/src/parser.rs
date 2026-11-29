@@ -98,6 +98,32 @@ fn wrapper_height(e: &Expr) -> usize {
     most
 }
 
+/// The most [`Expr::Call`]s on one path of `e` (a call within a call counts once per level):
+/// `SUM(1,IF(1,2))` is 2, `SUM(SUM(1),1)` is 2, `1+1` is 0. Excel repairs a file whose formulas
+/// nest more than 64 functions deep, so a writer of files warns about such cells; this walks the
+/// tree without recursing, as [`wrapper_height`] does, and calling a result (`LAMBDA(x,x)(2)`)
+/// counts through its callee, not as a level of its own.
+pub fn function_nesting(e: &Expr) -> u32 {
+    let mut most = 0u32;
+    let mut pending = vec![(e, 0u32)];
+    while let Some((e, d)) = pending.pop() {
+        let d = if matches!(e, Expr::Call(..)) { d + 1 } else { d };
+        most = most.max(d);
+        match e {
+            Expr::Array(rows) => pending.extend(rows.iter().flatten().map(|a| (a, d))),
+            Expr::Unary(_, a) | Expr::Paren(a) => pending.push((a, d)),
+            Expr::Binary(_, a, b) => pending.extend([(&**a, d), (&**b, d)]),
+            Expr::Call(_, args) => pending.extend(args.iter().map(|a| (a, d))),
+            Expr::Invoke(callee, args) => {
+                pending.push((callee, d));
+                pending.extend(args.iter().map(|a| (a, d)));
+            }
+            _ => {}
+        }
+    }
+    most
+}
+
 fn describe(t: &Tok) -> String {
     match t {
         Tok::RParen => "`)`".into(),
@@ -156,14 +182,14 @@ fn word_is_cell(w: &str) -> Option<Anchor> {
 /// function, never the built-in of the same name, and files need it back.
 pub fn normalize_function_name(name: &str) -> String {
     let u = name.to_ascii_uppercase();
-    for p in ["_XLFN._XLWS.", "_XLFN.", "_XLWS."] {
-        if let Some(r) = u.strip_prefix(p) {
-            return r.to_string();
-        }
+    let mut rest = u.as_str();
+    while let Some(body) = rest.strip_prefix("_XLFN.").or_else(|| rest.strip_prefix("_XLWS.")) {
+        rest = body;
     }
-    match u.strip_prefix("_XLUDF.") {
+    match rest.strip_prefix("_XLUDF.") {
         Some(r) => format!("_xludf.{r}"),
-        None => u,
+        None if rest.len() == u.len() => u,
+        None => rest.to_owned(),
     }
 }
 

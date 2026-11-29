@@ -32,6 +32,38 @@ fn subtotal_honours_header_false() {
 }
 
 #[test]
+fn subtotal_of_a_header_alone_changes_nothing() {
+    // #4263: a header row with no data under it was subtotalled as one group: two rows inserted,
+    // a SUBTOTAL that took in its own cell, and every formula below moved down.
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Group", "Amount"]]})).unwrap();
+    s.execute("cell.set", json!({"cell": "H9", "input": "=2+3"})).unwrap();
+    let before = s.doc().unwrap().wb.active().unwrap().clone();
+    let undo = s.doc().unwrap().undo.len();
+    let e = s.execute("data.subtotal", json!({"range": "A1:B1", "groupBy": "A", "columns": ["B"], "function": "sum", "header": true}));
+    assert!(e.is_err(), "{e:?}");
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert_eq!(sh.cells, before.cells, "no cell changed or moved");
+    assert_eq!(sh.value(CellRef::new(8, 7)), Value::Number(5.0), "H9 stays where it was");
+    assert_eq!(sh.summary_below, before.summary_below);
+    assert_eq!(s.doc().unwrap().undo.len(), undo, "nothing to undo");
+    // One data row is enough: one group and a grand total, as in Excel.
+    s.execute("range.setValues", json!({"range": "A2", "values": [["A", 10]]})).unwrap();
+    let r = s.execute("data.subtotal", json!({"range": "A1:B2", "groupBy": "A", "columns": ["B"], "function": "sum", "header": true})).unwrap();
+    assert_eq!(r["groups"], json!(1));
+    let get = |s: &mut Session, a: &str| s.execute("cell.get", json!({"cell": a})).unwrap();
+    assert_eq!(get(&mut s, "B3")["value"], json!(10.0));
+    assert_eq!(get(&mut s, "B4")["value"], json!(10.0));
+    // Without a header, a single row is data, not a header.
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["A", 10]]})).unwrap();
+    let r = s.execute("data.subtotal", json!({"range": "A1:B1", "groupBy": "A", "columns": ["B"], "header": false})).unwrap();
+    assert_eq!(r["groups"], json!(1));
+}
+
+#[test]
 fn subtotal_puts_summary_rows_below_their_detail() {
     let mut s = Session::new();
     s.new_workbook();
@@ -132,6 +164,24 @@ fn list_validation_without_formula1_is_an_error() {
     assert!(s.doc().unwrap().wb.active().unwrap().validations.is_empty());
     s.execute("data.validation", json!({"range": "A1:A3", "type": "list", "formula1": "\"a,b,c\""})).unwrap();
     assert_eq!(s.execute("data.validate", json!({"cell": "A1", "input": "a"})).unwrap()["ok"], json!(true));
+}
+
+#[test]
+fn protected_sheet_refuses_adding_or_replacing_validation() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let rule = |lo: &str, hi: &str| json!({"range": "A1", "type": "whole", "operator": "between", "formula1": lo, "formula2": hi});
+    s.execute("data.validation", rule("1", "10")).unwrap();
+    s.execute("review.protectSheet", json!({})).unwrap();
+
+    let add = s.execute("data.validation", json!({"range": "B1", "type": "whole", "operator": "between", "formula1": "1", "formula2": "10"}));
+    assert!(add.is_err(), "adding validation on a protected sheet must be refused");
+    let replace = s.execute("data.validation", rule("1", "1000"));
+    assert!(replace.is_err(), "replacing validation on a protected sheet must be refused");
+
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert_eq!(sh.validations.len(), 1);
+    assert_eq!((sh.validations[0].f1.as_str(), sh.validations[0].f2.as_deref()), ("1", Some("10")));
 }
 
 #[test]
@@ -616,6 +666,236 @@ fn autofilter_value_lists_and_equality_ignore_surrounding_spaces() {
     }
 }
 
+/// A sheet shaped like #3544's workbook: a numeric header row over text, an AutoFilter on
+/// A1:E9, and the active cell at J16, outside the data, as the file was saved.
+fn numeric_header_filter_sheet() -> Session {
+    let mut s = Session::new();
+    s.new_workbook();
+    let rows = json!([[1, 2, 3, 4, 5], ["d", 4], ["z", 26], ["a", 1], ["n", 14], ["b", 2], ["g", 7], ["c", 3], ["f", 6]]);
+    s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    s.execute("data.filter", json!({"range": "A1:E9"})).unwrap();
+    s.execute("selection.set", json!({"range": "J16"})).unwrap();
+    s
+}
+
+fn column_text(s: &Session, col: &str, rows: std::ops::RangeInclusive<u32>) -> Vec<String> {
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    rows.map(|r| sh.value(CellRef::parse(&format!("{col}{r}")).unwrap()).display()).collect()
+}
+
+fn autofilter_a1(s: &Session) -> Option<String> {
+    s.doc().unwrap().wb.active().unwrap().autofilter.as_ref().map(|a| a.range.a1())
+}
+
+#[test]
+fn filter_menu_sort_sorts_the_autofilter_range_whatever_the_active_cell() {
+    // #3544: with the cursor outside the data, the drop-down's sort sorted the cursor's cell.
+    let mut s = numeric_header_filter_sheet();
+    s.execute("data.sortAscending", json!({"column": "A", "filter": true})).unwrap();
+    assert_eq!(column_text(&s, "A", 2..=9), ["a", "b", "c", "d", "f", "g", "n", "z"]);
+    // Whole rows move: each letter keeps its number.
+    assert_eq!(column_text(&s, "B", 2..=9), ["1", "2", "3", "4", "6", "7", "14", "26"]);
+    s.execute("data.sortDescending", json!({"column": "A", "filter": true})).unwrap();
+    assert_eq!(column_text(&s, "A", 2..=9), ["z", "n", "g", "f", "d", "c", "b", "a"]);
+    // As in Excel, the active cell does not move.
+    assert_eq!(s.doc().unwrap().selection.active, CellRef::parse("J16").unwrap());
+}
+
+#[test]
+fn filter_menu_sort_descending_keeps_a_numeric_header_row_in_place() {
+    // #3544: the header guess saw numbers over text, called row 1 data, and Sort Descending
+    // dragged it to the bottom. The cursor sits inside the data so the old range was right and
+    // only the header decision is under test.
+    let mut s = numeric_header_filter_sheet();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("data.sortDescending", json!({"column": "A", "filter": true})).unwrap();
+    assert_eq!(column_text(&s, "A", 1..=9), ["1", "z", "n", "g", "f", "d", "c", "b", "a"]);
+    assert_eq!(column_text(&s, "E", 1..=1), ["5"]);
+    assert_eq!(autofilter_a1(&s), Some("A1:E9".to_string()));
+}
+
+#[test]
+fn filter_menu_sort_includes_a_row_appended_below_the_filter() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Name", "Qty"], ["d", 4], ["b", 2], ["c", 3]]})).unwrap();
+    s.execute("data.filter", json!({"range": "A1:B4"})).unwrap();
+    s.execute("range.setValues", json!({"range": "A5", "values": [["a", 1]]})).unwrap();
+    assert_eq!(autofilter_a1(&s), Some("A1:B5".to_string()));
+    // A selection still on the original block: the sort follows the filter, not the selection.
+    s.execute("selection.set", json!({"range": "A1:B4"})).unwrap();
+    s.execute("data.sortAscending", json!({"column": "A", "filter": true})).unwrap();
+    assert_eq!(column_text(&s, "A", 1..=5), ["Name", "a", "b", "c", "d"]);
+    assert_eq!(column_text(&s, "B", 2..=5), ["1", "2", "3", "4"]);
+}
+
+#[test]
+fn sorts_outside_the_filter_menu_still_guess_the_header() {
+    // Only the drop-down's sort pins the filter's header; the ribbon's buttons keep sorting the
+    // region at the cursor and guessing, even on a sheet that has an AutoFilter.
+    let mut s = numeric_header_filter_sheet();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("data.sortDescending", json!({"column": "A"})).unwrap();
+    assert_eq!(column_text(&s, "A", 1..=9), ["z", "n", "g", "f", "d", "c", "b", "a", "1"], "numbers over text: no header");
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Name", "Qty"], ["b", 2], ["a", 1]]})).unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    s.execute("data.sortAscending", json!({"column": "A"})).unwrap();
+    assert_eq!(column_text(&s, "A", 1..=3), ["Name", "a", "b"], "text over numbers: a header");
+}
+
+#[test]
+fn filter_menu_sort_without_an_autofilter_is_an_error_and_changes_nothing() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Name"], ["b"], ["a"]]})).unwrap();
+    s.execute("selection.set", json!({"range": "A1"})).unwrap();
+    let undo_before = s.doc().unwrap().undo.len();
+    assert!(s.execute("data.sortAscending", json!({"column": "A", "filter": true})).is_err());
+    assert!(s.execute("data.sortAscending", json!({"column": "A", "filter": true, "range": "A1:A3"})).is_err());
+    assert_eq!(column_text(&s, "A", 1..=3), ["Name", "b", "a"]);
+    // The refusal happens before anything is touched: no undo step, same selection, no filter.
+    assert_eq!(s.doc().unwrap().undo.len(), undo_before);
+    assert_eq!(s.doc().unwrap().selection.active.a1(), "A1");
+    assert_eq!(autofilter_a1(&s), None);
+}
+
+#[test]
+fn filter_menu_sort_with_a_range_is_an_error_even_with_a_filter() {
+    // The `range` guard, not the missing filter, must be what refuses this call: on a sheet
+    // with a filter it is the only error left, and it changes nothing either.
+    let mut s = numeric_header_filter_sheet();
+    let undo_before = s.doc().unwrap().undo.len();
+    assert!(s.execute("data.sortAscending", json!({"column": "A", "filter": true, "range": "A1:E9"})).is_err());
+    assert_eq!(column_text(&s, "A", 1..=9), ["1", "d", "z", "a", "n", "b", "g", "c", "f"]);
+    assert_eq!(autofilter_a1(&s).as_deref(), Some("A1:E9"));
+    assert_eq!(s.doc().unwrap().undo.len(), undo_before);
+    assert_eq!(s.doc().unwrap().selection.active.a1(), "J16");
+}
+
+#[test]
+fn filter_menu_sort_without_a_column_sorts_by_the_filters_first_column() {
+    // No column named: the filter's first column drives, not the active cell clamped into the
+    // filter (J16 would clamp to E, whose data cells are all empty and would sort nothing).
+    let mut s = numeric_header_filter_sheet();
+    s.execute("data.sortAscending", json!({"filter": true})).unwrap();
+    assert_eq!(column_text(&s, "A", 2..=9), ["a", "b", "c", "d", "f", "g", "n", "z"]);
+}
+
+#[test]
+fn filter_menu_sort_on_a_table_keeps_the_totals_row_and_uses_the_tables_header_flag() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["zzz", "Qty"], ["b", 2], ["a", 1], ["c", 3]]})).unwrap();
+    s.execute("data.filter", json!({"range": "A1:B5"})).unwrap();
+    let made = s.execute("home.formatAsTable", json!({"range": "A1:B4"})).unwrap();
+    let tname = made["table"].as_str().unwrap().to_string();
+    s.execute("table.totalRow", json!({"table": tname, "on": true})).unwrap();
+    // The table now spans A1:B5, the same range as the filter, with a totals row at the bottom.
+    let totals_row = column_text(&s, "A", 5..=5);
+    s.execute("selection.set", json!({"range": "J16"})).unwrap();
+    s.execute("data.sortAscending", json!({"column": "A", "filter": true})).unwrap();
+    // The table's header row stays on top and the totals row at the bottom; the data sorts.
+    assert_eq!(column_text(&s, "A", 1..=4), ["zzz", "a", "b", "c"]);
+    assert_eq!(column_text(&s, "A", 5..=5), totals_row);
+    // With the table's header row off, the first row is data and sorts with the rest.
+    s.execute("table.headerRow", json!({"table": tname, "on": false})).unwrap();
+    s.execute("data.sortAscending", json!({"column": "A", "filter": true})).unwrap();
+    assert_eq!(column_text(&s, "A", 1..=4), ["a", "b", "c", "zzz"]);
+    assert_eq!(column_text(&s, "A", 5..=5), totals_row);
+}
+
+// ---------------------------------------------------------------- Ctrl+Enter fill validation (#3670)
+
+/// A sheet with a "whole number greater than 10" rule of each style on its range.
+fn fill_rules(rules: &[(&str, &str)]) -> Session {
+    let mut s = Session::new();
+    s.new_workbook();
+    for (range, style) in rules {
+        let p = json!({"range": range, "type": "whole", "operator": "greaterThan", "formula1": "10", "errorStyle": style, "errorMessage": format!("{style} at {range}")});
+        s.execute("data.validation", p).unwrap();
+    }
+    s
+}
+
+fn fill_check(s: &Session, ranges: &str, input: &str) -> FillValidation {
+    let ranges: Vec<RangeRef> = ranges.split(',').map(|r| RangeRef::parse(r).unwrap()).collect();
+    check_fill_validation(&s.doc().unwrap().wb, 0, &ranges, input)
+}
+
+fn alert(v: FillValidation) -> (String, ErrorStyle) {
+    match v {
+        FillValidation::Alert(a) => (a.cell.a1(), a.rule.error_style),
+        other => panic!("expected an alert, got {other:?}"),
+    }
+}
+
+#[test]
+fn fill_check_asks_every_destination_not_only_the_first() {
+    let s = fill_rules(&[("A2", "stop")]);
+    assert_eq!(alert(fill_check(&s, "A1:A3", "5")), ("A2".into(), ErrorStyle::Stop));
+    assert!(matches!(fill_check(&s, "A1:A3", "50"), FillValidation::Passed));
+    assert!(matches!(fill_check(&s, "C1:C3", "5"), FillValidation::Passed), "no rule on the destinations");
+}
+
+#[test]
+fn fill_check_asks_destinations_in_every_area_of_a_multi_area_fill() {
+    // A Stop in a later area of a multi-area fill decides the whole fill, for a literal
+    // input and for a formula judged per destination alike.
+    let s = fill_rules(&[("C2", "stop")]);
+    assert_eq!(alert(fill_check(&s, "A1:A2,C1:C2", "5")), ("C2".into(), ErrorStyle::Stop));
+    assert!(matches!(fill_check(&s, "A1:A2,C1:C2", "50"), FillValidation::Passed));
+    let mut s = fill_rules(&[]);
+    s.execute("data.validation", json!({"range": "C2", "type": "custom", "formula1": "=FALSE"})).unwrap();
+    assert_eq!(alert(fill_check(&s, "A1:A2,C1:C2", "=ROW()")), ("C2".into(), ErrorStyle::Stop));
+}
+
+#[test]
+fn fill_check_reports_the_most_severe_style_first_met() {
+    // A Stop later in the fill wins over a Warning and an Information met before it.
+    let s = fill_rules(&[("A1", "information"), ("A2", "warning"), ("A3", "stop")]);
+    assert_eq!(alert(fill_check(&s, "A1:A3", "5")), ("A3".into(), ErrorStyle::Stop));
+    assert_eq!(alert(fill_check(&s, "A1:A2", "5")), ("A2".into(), ErrorStyle::Warning));
+    assert_eq!(alert(fill_check(&s, "A1", "5")), ("A1".into(), ErrorStyle::Information));
+}
+
+#[test]
+fn fill_check_skips_rows_a_filter_hides() {
+    // range.fill doesn't write rows an applied filter hides (#1175), so their rules don't decide.
+    let mut s = fill_rules(&[]);
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Val", "Tag"], ["", "keep"], ["", "hide"], ["", "keep"]]})).unwrap();
+    s.execute("data.filter", json!({"range": "A1:B4"})).unwrap();
+    s.execute("data.filterBy", json!({"column": "B", "values": ["keep"]})).unwrap();
+    s.execute("data.validation", json!({"range": "A3", "type": "whole", "operator": "greaterThan", "formula1": "10"})).unwrap();
+    assert!(matches!(fill_check(&s, "A2:A4", "5"), FillValidation::Passed));
+    s.execute("data.validation", json!({"range": "A4", "type": "whole", "operator": "greaterThan", "formula1": "10"})).unwrap();
+    assert_eq!(alert(fill_check(&s, "A2:A4", "5")), ("A4".into(), ErrorStyle::Stop));
+}
+
+#[test]
+fn literal_fill_is_checked_against_the_filled_workbook_formula_fill_per_destination() {
+    // "At most one cell of A1:A3 filled": each cell alone accepts an entry, the three filled don't.
+    let mut s = fill_rules(&[]);
+    s.execute("data.validation", json!({"range": "A1:A3", "type": "custom", "formula1": "=COUNTA($A$1:$A$3)<=1"})).unwrap();
+    assert!(check_validation(&s.doc().unwrap().wb, 0, CellRef::parse("A2").unwrap(), "x").is_none(), "alone, each cell accepts x");
+    assert_eq!(alert(fill_check(&s, "A1:A3", "x")), ("A1".into(), ErrorStyle::Stop));
+    // A formula is judged per destination as typed there alone (as the typed-in cell's check does),
+    // so the same rule lets it through.
+    assert!(matches!(fill_check(&s, "A1:A3", "=ROW()"), FillValidation::Passed));
+    s.execute("data.validation", json!({"range": "A2", "type": "custom", "formula1": "=FALSE"})).unwrap();
+    assert_eq!(alert(fill_check(&s, "A1:A3", "=ROW()")), ("A2".into(), ErrorStyle::Stop));
+}
+
+#[test]
+fn fill_check_over_the_fill_bound_is_not_checked_rather_than_passed() {
+    let s = fill_rules(&[("A1", "stop")]);
+    // 2 × 1,000,001 cells: one area over MAX_FILL_AREA, which range.fill refuses too.
+    assert!(matches!(fill_check(&s, "A1:B1000001", "5"), FillValidation::NotChecked));
+    assert!(matches!(fill_check(&s, "A1:B1000001", "=1"), FillValidation::NotChecked));
+    assert!(matches!(fill_check(&s, "C1:C3,A1:B1000001", "50"), FillValidation::NotChecked));
+}
+
 fn finds(item: &str, typed: &str) -> bool {
     search_matches(&search_fold(item), &search_term(typed))
 }
@@ -755,4 +1035,163 @@ fn list_search_source_matches_list_items_within_budget() {
     }
     // The spilled SEQUENCE is read cell by cell like stored values.
     assert_eq!(list_search_source(&wb, 0, CellRef::new(0, 2), &rules[1], 100).items, ["1", "2", "3", "4"]);
+}
+
+#[test]
+fn remove_duplicates_with_table_totals_row_shrinks_table_and_updates_refs() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({"range": "A1", "values": [["Key", "Amount", "ID"], ["a", 10, "R01"], ["a", 99, "R02"], ["b", 20, "R03"], ["b", 77, "R04"]]}),
+    )
+    .unwrap();
+    s.execute("insert.table", json!({"range": "A1:C5", "header": true, "name": "Orders"})).unwrap();
+    s.execute("table.totalRow", json!({"table": "Orders", "on": true})).unwrap();
+    s.execute("table.totalFunction", json!({"table": "Orders", "column": "Amount", "function": "sum"})).unwrap();
+    s.execute("cell.set", json!({"cell": "E2", "input": "=ROWS(Orders[Amount])"})).unwrap();
+    s.execute("cell.set", json!({"cell": "F2", "input": "=Orders[[#Totals],[Amount]]"})).unwrap();
+    s.execute("data.removeDuplicates", json!({"range": "A1:C6", "columns": ["A"], "header": true})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert_eq!(sh.tables[0].range.a1(), "A1:C4");
+    assert_eq!(sh.value(CellRef::parse("C2").unwrap()), Value::text("R01"));
+    assert_eq!(sh.value(CellRef::parse("C3").unwrap()), Value::text("R03"));
+    assert_eq!(sh.value(CellRef::parse("B4").unwrap()), Value::Number(30.0));
+    assert_eq!(sh.value(CellRef::parse("B6").unwrap()), Value::Empty);
+    assert_eq!(sh.value(CellRef::parse("E2").unwrap()), Value::Number(2.0));
+    assert_eq!(sh.value(CellRef::parse("F2").unwrap()), Value::Number(30.0));
+}
+
+#[test]
+fn remove_duplicates_moved_totals_formula_with_a1_range_shrinks() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Key"], ["a"], ["a"], ["b"], ["c"]]})).unwrap();
+    s.execute("insert.table", json!({"range": "A1:A5", "header": true, "name": "T"})).unwrap();
+    s.execute("table.totalRow", json!({"table": "T", "on": true})).unwrap();
+    s.execute("cell.set", json!({"cell": "A6", "input": "=COUNTA(A2:A5)"})).unwrap();
+    s.execute("data.removeDuplicates", json!({"range": "A1:A6", "columns": ["A"], "header": true})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert_eq!(sh.tables[0].range.a1(), "A1:A5");
+    let f = sh.cell(CellRef::parse("A5").unwrap()).and_then(|c| c.formula.clone()).unwrap();
+    assert_eq!(f.text.trim_start_matches('='), "COUNTA(A2:A4)");
+    assert_eq!(sh.value(CellRef::parse("A5").unwrap()), Value::Number(3.0));
+}
+
+#[test]
+fn remove_duplicates_keeps_totals_formulas_pointing_below_the_table() {
+    // Rows below the table don't move when duplicate rows are compacted away, so a totals formula
+    // reading one must keep reading it.
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Key", "Amount"], ["a", 10], ["a", 99], ["b", 20], ["c", 30]]})).unwrap();
+    s.execute("insert.table", json!({"range": "A1:B5", "header": true, "name": "T"})).unwrap();
+    s.execute("table.totalRow", json!({"table": "T", "on": true})).unwrap();
+    s.execute("cell.set", json!({"cell": "A10", "input": 100})).unwrap();
+    s.execute("cell.set", json!({"cell": "B6", "input": "=A10"})).unwrap();
+    s.execute("data.removeDuplicates", json!({"range": "A1:B6", "columns": ["A"], "header": true})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert_eq!(sh.tables[0].range.a1(), "A1:B5");
+    let f = sh.cell(CellRef::parse("B5").unwrap()).and_then(|c| c.formula.clone()).unwrap();
+    assert_eq!(f.text.trim_start_matches('='), "A10");
+    assert_eq!(sh.value(CellRef::parse("B5").unwrap()), Value::Number(100.0));
+}
+
+#[test]
+fn remove_duplicates_moved_totals_formula_adjusts_for_actual_removed_rows() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Key", "Amount"], ["a", 10], ["a", 99], ["b", 20], ["c", 30]]})).unwrap();
+    s.execute("insert.table", json!({"range": "A1:B5", "header": true, "name": "T"})).unwrap();
+    s.execute("table.totalRow", json!({"table": "T", "on": true})).unwrap();
+    s.execute("cell.set", json!({"cell": "A10", "input": 100})).unwrap();
+    s.execute("cell.set", json!({"cell": "A6", "input": "=A10+B4"})).unwrap();
+    s.execute("cell.set", json!({"cell": "B6", "input": "=SUM(B4:B5)"})).unwrap();
+    s.execute("data.removeDuplicates", json!({"range": "A1:B6", "columns": ["A"], "header": true})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert_eq!(sh.tables[0].range.a1(), "A1:B5");
+    let fb = sh.cell(CellRef::parse("B5").unwrap()).and_then(|c| c.formula.clone()).unwrap();
+    assert_eq!(fb.text.trim_start_matches('='), "SUM(B3:B4)");
+    assert_eq!(sh.value(CellRef::parse("B5").unwrap()), Value::Number(50.0));
+    let fa = sh.cell(CellRef::parse("A5").unwrap()).and_then(|c| c.formula.clone()).unwrap();
+    assert_eq!(fa.text.trim_start_matches('='), "A10+B3");
+    assert_eq!(sh.value(CellRef::parse("A5").unwrap()), Value::Number(120.0));
+}
+
+#[test]
+fn remove_duplicates_moved_totals_formula_handles_multiple_removed_rows_and_ref_error() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute(
+        "range.setValues",
+        json!({"range": "A1", "values": [["Key", "Amount", "Note"], ["a", 10, "k1"], ["a", 99, "d1"], ["b", 20, "k2"], ["b", 88, "d2"], ["c", 30, "k3"]]}),
+    )
+    .unwrap();
+    s.execute("insert.table", json!({"range": "A1:C6", "header": true, "name": "T"})).unwrap();
+    s.execute("table.totalRow", json!({"table": "T", "on": true})).unwrap();
+    s.execute("cell.set", json!({"cell": "D4", "input": 7})).unwrap();
+    s.execute("cell.set", json!({"cell": "D6", "input": 8})).unwrap();
+    s.execute("cell.set", json!({"cell": "A7", "input": "=B3"})).unwrap();
+    s.execute("cell.set", json!({"cell": "B7", "input": "=SUM(B4:B6)"})).unwrap();
+    s.execute("cell.set", json!({"cell": "C7", "input": "=SUM(D4:D6)"})).unwrap();
+    s.execute("data.removeDuplicates", json!({"range": "A1:C7", "columns": ["A"], "header": true})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert_eq!(sh.tables[0].range.a1(), "A1:C5");
+    let fa = sh.cell(CellRef::parse("A5").unwrap()).and_then(|c| c.formula.clone()).unwrap();
+    assert_eq!(fa.text.trim_start_matches('='), "#REF!");
+    assert_eq!(sh.value(CellRef::parse("A5").unwrap()), Value::Error(gridcraft_core::CellError::Ref));
+    let fb = sh.cell(CellRef::parse("B5").unwrap()).and_then(|c| c.formula.clone()).unwrap();
+    assert_eq!(fb.text.trim_start_matches('='), "SUM(B3:B4)");
+    assert_eq!(sh.value(CellRef::parse("B5").unwrap()), Value::Number(50.0));
+    let fc = sh.cell(CellRef::parse("C5").unwrap()).and_then(|c| c.formula.clone()).unwrap();
+    assert_eq!(fc.text.trim_start_matches('='), "SUM(D4:D6)");
+    assert_eq!(sh.value(CellRef::parse("C5").unwrap()), Value::Number(15.0));
+}
+
+/// #4502: on a sheet with rows hidden by default, Unhide Rows shows rows that have no entry (it
+/// gives them one), Unhide Rows over the whole sheet ends the setting, and grouping, AutoFit or
+/// typing into a hidden row does not show it.
+#[test]
+fn rows_hidden_by_default_unhide_and_stay_hidden_otherwise() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["a"], ["b"], ["c"]]})).unwrap();
+    {
+        let sh = Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(0).unwrap();
+        sh.rows_hidden_by_default = true;
+        sh.rows.insert(0, LineInfo::default());
+    }
+    let hidden = |s: &Session, r: u32| s.doc().unwrap().wb.active().unwrap().is_row_hidden(r);
+    assert!(!hidden(&s, 0) && hidden(&s, 1) && hidden(&s, 2) && hidden(&s, 50));
+    s.execute("data.group", json!({"rows": "20:22"})).unwrap();
+    s.execute("home.autofitRowHeight", json!({"rows": "2:3"})).unwrap();
+    s.execute("range.setValues", json!({"range": "A21", "values": [["x"]]})).unwrap();
+    assert!(hidden(&s, 1) && hidden(&s, 2) && hidden(&s, 20), "grouping, AutoFit and typing keep rows hidden");
+    s.execute("home.unhideRows", json!({"rows": "2:2"})).unwrap();
+    assert!(!hidden(&s, 1), "row 2 shows");
+    assert!(hidden(&s, 30), "rows outside the selection stay hidden");
+    assert!(s.doc().unwrap().wb.active().unwrap().rows_hidden_by_default);
+    s.execute("home.unhideRows", json!({"rows": "1:1048576"})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert!(!sh.rows_hidden_by_default);
+    assert!(!sh.is_row_hidden(50) && !sh.is_row_hidden(20) && !sh.is_row_hidden(1_048_575));
+}
+
+/// #4502: sorting keeps each row's own hidden state on a sheet with rows hidden by default. A row
+/// height moving onto a row without an entry must not make that row show.
+#[test]
+fn sort_keeps_rows_hidden_by_default_hidden() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [[3], [2], [1]]})).unwrap();
+    {
+        let sh = Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(0).unwrap();
+        sh.rows_hidden_by_default = true;
+        sh.rows.insert(0, LineInfo { size: Some(40.0), custom: true, ..LineInfo::default() });
+    }
+    s.execute("data.sort", json!({"range": "A1:A3", "header": false, "keys": [{"column": "A"}]})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert_eq!(sh.value(CellRef::new(2, 0)).display(), "3");
+    assert!(!sh.is_row_hidden(0), "row 1 keeps its entry and shows");
+    assert!(sh.is_row_hidden(1) && sh.is_row_hidden(2), "rows 2 and 3 stay hidden");
 }

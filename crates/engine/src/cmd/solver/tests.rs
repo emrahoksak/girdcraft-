@@ -81,6 +81,24 @@ fn integer_and_binary_constraints_use_branch_and_bound() {
 }
 
 #[test]
+fn simplex_value_goal_preserves_target_across_large_offset_cancellation() {
+    let mut s = s();
+    set(&mut s, &[("A1", "0"), ("A2", "1"), ("B1", "=A1+1000000000000000*(A2-1)")]);
+    let r = s
+        .execute(
+            "data.solver",
+            json!({"objective": "B1", "goal": "value", "value": 0.3, "variables": "A1:A2", "constraints": ["A1 <= 1", "A2 = 1"], "method": "simplex"}),
+        )
+        .unwrap();
+    assert_eq!(r["status"], "infeasible", "{r}");
+    assert_eq!(r["objective"], serde_json::Value::Null, "an unreliable objective is not reported as a solution: {r}");
+    assert_eq!(r["values"], json!({}), "an unreliable solution is not reported: {r}");
+    assert_eq!(r["changed"], false, "the worksheet is left unchanged: {r}");
+    assert_eq!((n(&s, "A1"), n(&s, "A2"), n(&s, "B1")), (0.0, 1.0, 0.0));
+    assert_eq!((r["model"]["goal"].as_str(), r["model"]["value"].as_f64()), (Some("value"), Some(0.3)));
+}
+
+#[test]
 fn grg_finds_smooth_optima() {
     // Largest rectangle with perimeter at most 20: a 5 × 5 square, area 25.
     let mut s = s();
@@ -1787,6 +1805,40 @@ fn infeasible_unbounded_and_nonlinear_models_are_reported() {
     assert_eq!(r["status"], "notLinear");
 }
 
+/// #3857: a large constant does not hide a curved objective from Simplex LP's linearity check.
+/// The issue's model starts at its maximum (A1 = 2), and each offset it lists, a negative one,
+/// the convex counterpart minimised, and the model scaled by 100,000, is refused as not linear and
+/// leaves A1 as it was. A linear model with the same or larger constants still solves.
+#[test]
+fn a_large_constant_does_not_hide_a_nonlinear_objective_from_simplex() {
+    let mut s = s();
+    let mut curved: Vec<(String, &str)> =
+        ["10000000", "100000000", "200000000", "300000000", "1000000000", "-10000000"].iter().map(|c| (format!("={c}-(A1-2)^2"), "max")).collect();
+    curved.push(("=10000000+(A1-2)^2".into(), "min"));
+    curved.push(("=1000000000000-100000*(A1-2)^2".into(), "max"));
+    for (formula, goal) in &curved {
+        set(&mut s, &[("A1", "2"), ("B1", formula)]);
+        let r = s
+            .execute("data.solver", json!({"objective": "B1", "goal": goal, "variables": "A1", "constraints": ["A1 <= 4"], "method": "simplex"}))
+            .unwrap();
+        assert_eq!((r["status"].as_str(), r["changed"].as_bool()), (Some("notLinear"), Some(false)), "{formula} ({goal}): {r}");
+        assert_eq!(n(&s, "A1"), 2.0, "{formula}: A1 is left as it was");
+    }
+    for (formula, want) in [("=10000000+3*A1", 10000012.0), ("=1000000000000000+A1", 1000000000000004.0), ("=-1000000000+0.5*A1", -999999998.0)] {
+        set(&mut s, &[("A1", "2"), ("B1", formula)]);
+        let r = s.execute("data.solver", json!({"objective": "B1", "variables": "A1", "constraints": ["A1 <= 4"], "method": "simplex"})).unwrap();
+        assert_eq!(r["status"], "optimal", "{formula}: {r}");
+        assert_eq!((n(&s, "A1"), n(&s, "B1")), (4.0, want), "{formula}");
+    }
+    // Linear, but a value this large is rounded in its last bits at the check's point: that
+    // rounding is not curvature.
+    for formula in ["=123456789012345+0.7*A1", "=1000000000000+A1/3"] {
+        set(&mut s, &[("A1", "2"), ("B1", formula)]);
+        let r = s.execute("data.solver", json!({"objective": "B1", "variables": "A1", "constraints": ["A1 <= 4"], "method": "simplex"})).unwrap();
+        assert_eq!((r["status"].as_str(), n(&s, "A1")), (Some("optimal"), 4.0), "{formula}: {r}");
+    }
+}
+
 #[test]
 fn hostile_models_are_refused_without_panicking() {
     let mut s = s();
@@ -1947,5 +1999,206 @@ fn save_model_counts_areas_outside_quoted_sheet_names() {
         let two = json!({"objective": format!("{q}!$B$1"), "variables": format!("{q}!$A$1:$A$2"), "constraints": [format!("{q}!$A$1:$A$2 <= {q}!$C$1,{q}!$C$2")]});
         let e = s.execute("data.solverSaveModel", json!({"to": "J1", "model": two})).unwrap_err().to_string();
         assert!(e.contains("one range"), "{name}: {e}");
+    }
+}
+
+#[test]
+fn simplex_infeasible_with_redundant_large_bound() {
+    let mut s = s();
+    set(&mut s, &[("A1", "0"), ("B1", "=A1")]);
+    let r = s
+        .execute(
+            "data.solver",
+            json!({
+                "objective": "B1",
+                "goal": "min",
+                "variables": "A1",
+                "constraints": ["B1 >= 2", "B1 <= 1", "B1 <= 1000000000"],
+                "method": "simplex",
+            }),
+        )
+        .unwrap();
+    assert_eq!(r["status"], "infeasible", "{r}");
+
+    // Same contradiction with maximization and a large bound on a separate variable.
+    set(&mut s, &[("A1", "0"), ("A2", "0"), ("B1", "=A1"), ("C1", "=A2")]);
+    let r = s
+        .execute(
+            "data.solver",
+            json!({
+                "objective": "B1",
+                "goal": "max",
+                "variables": "A1:A2",
+                "constraints": ["B1 >= 2", "B1 <= 1", "C1 <= 1000000000"],
+                "method": "simplex",
+            }),
+        )
+        .unwrap();
+    assert_eq!(r["status"], "infeasible", "{r}");
+}
+
+#[test]
+fn simplex_integer_branch_and_bound_ignores_cancelled_fixed_variable_offset() {
+    for opt in [0.0, 0.1, 5.0] {
+        let mut s = s();
+        set(&mut s, &[("A1", "0"), ("A2", "0"), ("A3", "1"), ("B1", "=3*A1+2*A2+1000000000000*(A3-1)"), ("B2", "=A1+A2")]);
+        let r = s
+            .execute(
+                "data.solver",
+                json!({
+                    "objective": "B1",
+                    "variables": "A1:A3",
+                    "constraints": ["B2 <= 2.5", "A1 int", "A2 bin", "A3 = 1"],
+                    "method": "simplex",
+                    "integerOptimality": opt,
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["status"], "optimal", "opt={opt}: {r}");
+        assert!((r["objective"].as_f64().unwrap() - 6.0).abs() < 1e-9, "opt={opt}: {r}");
+        assert!((n(&s, "A1") - 2.0).abs() < 1e-9 && n(&s, "A2").abs() < 1e-9 && (n(&s, "A3") - 1.0).abs() < 1e-9, "opt={opt}: {r}");
+    }
+
+    // Minimising the negated objective with the same large fixed-variable offset also finds -6.
+    let mut s = s();
+    set(&mut s, &[("A1", "0"), ("A2", "0"), ("A3", "1"), ("B1", "=-3*A1-2*A2+1000000000000*(A3-1)"), ("B2", "=A1+A2")]);
+    let r = s
+        .execute(
+            "data.solver",
+            json!({
+                "objective": "B1",
+                "goal": "min",
+                "variables": "A1:A3",
+                "constraints": ["B2 <= 2.5", "A1 int", "A2 bin", "A3 = 1"],
+                "method": "simplex",
+                "integerOptimality": 0,
+            }),
+        )
+        .unwrap();
+    assert_eq!(r["status"], "optimal", "{r}");
+    assert!((r["objective"].as_f64().unwrap() + 6.0).abs() < 1e-9, "{r}");
+    assert!((n(&s, "A1") - 2.0).abs() < 1e-9 && n(&s, "A2").abs() < 1e-9 && (n(&s, "A3") - 1.0).abs() < 1e-9, "{r}");
+}
+
+#[test]
+fn simplex_integer_branch_and_bound_keeps_tight_tolerance_with_large_objective_constant() {
+    for goal in ["max", "min"] {
+        let sign = if goal == "max" { "+" } else { "-" };
+        let mut s = s();
+        let f = format!("={sign}3*A1{sign}2*A2+1000000000000");
+        set(&mut s, &[("A1", "0"), ("A2", "0"), ("B1", f.as_str()), ("B2", "=A1+A2")]);
+        let r = s
+            .execute(
+                "data.solver",
+                json!({
+                    "objective": "B1",
+                    "goal": goal,
+                    "variables": "A1:A2",
+                    "constraints": ["B2 <= 2.5", "A1 int", "A2 bin"],
+                    "method": "simplex",
+                    "integerOptimality": 0,
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["status"], "optimal", "{goal}: {r}");
+        let want = if goal == "max" { 1_000_000_000_006.0 } else { 999_999_999_994.0 };
+        assert!((r["objective"].as_f64().unwrap() - want).abs() < 1e-3, "{goal}: {r}");
+        assert!((n(&s, "A1") - 2.0).abs() < 1e-9 && n(&s, "A2").abs() < 1e-9, "{goal}: {r}");
+    }
+}
+
+/// A large coefficient on a variable that is *not* fixed at the root can still cancel the
+/// objective's constant at the solution. The pruning allowance must not grow with it.
+#[test]
+fn simplex_integer_branch_and_bound_ignores_cancelled_unfixed_variable_offset() {
+    for goal in ["max", "min"] {
+        let sign = if goal == "max" { "+" } else { "-" };
+        // Maximising `3x + 2y - 1e12*(z-1)`, or minimising its negation: linearised at z = 1 the
+        // constant is -1e12, so the z term cancels it only at z = 1, which every relaxation picks.
+        let big = if goal == "max" { "-" } else { "+" };
+        let mut s = s();
+        set(&mut s, &[("A1", "0"), ("A2", "0"), ("A3", "1"), ("B1", &format!("={sign}3*A1{sign}2*A2{big}1000000000000*(A3-1)")), ("B2", "=A1+A2")]);
+        let r = s
+            .execute(
+                "data.solver",
+                json!({
+                    "objective": "B1",
+                    "goal": goal,
+                    "variables": "A1:A3",
+                    "constraints": ["B2 <= 2.5", "A1 int", "A2 bin", "A3 >= 1", "A3 <= 2"],
+                    "method": "simplex",
+                    "integerOptimality": 0,
+                }),
+            )
+            .unwrap();
+        let want = if goal == "max" { 6.0 } else { -6.0 };
+        assert_eq!(r["status"], "optimal", "{goal}: {r}");
+        assert!((r["objective"].as_f64().unwrap() - want).abs() < 1e-9, "{goal}: {r}");
+        assert!((n(&s, "A1") - 2.0).abs() < 1e-9 && n(&s, "A2").abs() < 1e-9 && (n(&s, "A3") - 1.0).abs() < 1e-9, "{goal}: {r}");
+    }
+}
+
+#[test]
+fn solver_refuses_variables_in_merged_cells() {
+    for var in ["A2", "A1", "A1:A2"] {
+        let mut s = s();
+        set(&mut s, &[("A1", "2"), ("B1", "=A2*2+A1")]);
+        s.execute("home.mergeCells", json!({"range": "A1:A2"})).unwrap();
+        let before = s.execute("sheet.read", json!({"range": "A1:B2"})).unwrap();
+        let p = json!({"objective": "B1", "goal": "max", "variables": var, "constraints": ["A2 <= 10"], "method": "simplex", "keep": true});
+        assert!(s.execute("data.solver", p).is_err(), "{var}");
+        assert_eq!(s.execute("sheet.read", json!({"range": "A1:B2"})).unwrap(), before, "{var}");
+    }
+    // A merge elsewhere does not matter.
+    let mut s = s();
+    set(&mut s, &[("A1", "2"), ("B1", "=A1*2")]);
+    s.execute("home.mergeCells", json!({"range": "D1:E1"})).unwrap();
+    let p = json!({"objective": "B1", "goal": "max", "variables": "A1", "constraints": ["A1 <= 10"], "method": "simplex", "keep": true});
+    let r = s.execute("data.solver", p).unwrap();
+    assert_eq!(r["status"], "optimal", "{r}");
+}
+
+#[test]
+fn precision_as_displayed_does_not_certify_a_committed_constraint_violation() {
+    let cases = [
+        ("max", "=A1*2", "A1 <= 0.5", "0", "simplex"),
+        ("min", "=A1*2", "A1 >= 0.4", "0", "simplex"),
+        ("max", "=A1*3", "B1 <= 1", "0", "simplex"),
+        ("min", "=A1*2", "A1 >= 0.34", "0.0", "simplex"),
+        // Large values: a tolerance relative to the bound would be a whole displayed step.
+        ("min", "=A1*2", "B1 >= 2000000.06", "0.0", "simplex"),
+        ("min", "=A1*2", "A1 >= 1000000.04", "0.0", "simplex"),
+        ("max", "=A1*2", "A1 <= 0.5", "0", "grg"),
+        ("max", "=A1*2", "A1 <= 0.5", "0", "evolutionary"),
+    ];
+    for (goal, obj_formula, constraint, fmt, method) in cases {
+        let mut s = s();
+        set(&mut s, &[("A1", "0"), ("B1", "=A1*2"), ("C1", obj_formula), ("D1", &format!("={constraint}"))]);
+        s.execute("home.numberFormat", json!({"range": "A1", "code": fmt})).unwrap();
+        s.execute("formulas.calculationOptions", json!({"precisionAsDisplayed": true})).unwrap();
+        let r = s
+            .execute("data.solver", json!({"objective": "C1", "goal": goal, "variables": "A1", "constraints": [constraint], "method": method}))
+            .unwrap();
+        if r["changed"].as_bool() == Some(true) {
+            let check = s.doc().unwrap().wb.active().unwrap().value(CellRef::parse("D1").unwrap());
+            assert_eq!(check, Value::Bool(true), "{method} {goal} {constraint}: {r}");
+            let committed_a1 = n(&s, "A1");
+            let committed_c1 = n(&s, "C1");
+            assert_eq!(r["values"]["A1"].as_f64(), Some(committed_a1), "{method} {goal} {constraint}: {r}");
+            assert_eq!(r["objective"].as_f64(), Some(committed_c1), "{method} {goal} {constraint}: {r}");
+        }
+    }
+    // Controls: 0.0 format allows 0.5, and Precision as Displayed off allows 0.5 under 0 format.
+    for (fmt, precision) in [("0.0", true), ("0", false)] {
+        let mut s = s();
+        set(&mut s, &[("A1", "0"), ("B1", "=A1*2"), ("C1", "=A1<=0.5")]);
+        s.execute("home.numberFormat", json!({"range": "A1", "code": fmt})).unwrap();
+        s.execute("formulas.calculationOptions", json!({"precisionAsDisplayed": precision})).unwrap();
+        let r = s
+            .execute("data.solver", json!({"objective": "B1", "goal": "max", "variables": "A1", "constraints": ["A1 <= 0.5"], "method": "simplex"}))
+            .unwrap();
+        assert_eq!(r["status"], "optimal", "{fmt} {precision}: {r}");
+        assert!((n(&s, "A1") - 0.5).abs() < 1e-9, "{fmt} {precision}: {r}");
+        assert_eq!(s.doc().unwrap().wb.active().unwrap().value(CellRef::parse("C1").unwrap()), Value::Bool(true));
     }
 }

@@ -335,18 +335,26 @@ fn valid_name(n: &str) -> bool {
     n.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '\\' | '?'))
 }
 
-/// Looks like an R1C1 reference (`R`, `C`, `RC`, `R2`, `C3`, `R1C1`), which Excel doesn't
-/// accept as a name.
+/// Rejects name prefixes that Excel reads as R1C1 references. A dot directly after the
+/// number (`R1.Total`) separates the name from that prefix.
 pub(crate) fn is_r1c1(n: &str) -> bool {
-    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
-    let mut rest = n;
-    if let Some(r) = rest.strip_prefix(['R', 'r']) {
-        rest = r.get(digits(r)..).unwrap_or("");
+    fn reference_number(text: &str, limit: u32) -> Option<&str> {
+        let end = text.bytes().take_while(u8::is_ascii_digit).count();
+        let number = text.get(..end)?.parse::<u32>().ok()?;
+        (1..=limit).contains(&number).then(|| &text[end..])
     }
-    if let Some(c) = rest.strip_prefix(['C', 'c']) {
-        rest = c.get(digits(c)..).unwrap_or("");
+    if ["R", "C", "RC"].iter().any(|reserved| n.eq_ignore_ascii_case(reserved)) {
+        return true;
     }
-    rest.is_empty() && !n.is_empty()
+    let column = |text: &str| {
+        text.strip_prefix(['C', 'c'])
+            .and_then(|rest| reference_number(rest, gridcraft_core::MAX_COLS))
+            .is_some_and(|rest| !rest.starts_with('.'))
+    };
+    if let Some(rest) = n.strip_prefix(['R', 'r']) {
+        return reference_number(rest, gridcraft_core::MAX_ROWS).map_or_else(|| column(rest), |tail| !tail.starts_with('.'));
+    }
+    column(n)
 }
 
 fn define_name(s: &mut Session, p: &Json) -> Result<Json> {
@@ -354,7 +362,7 @@ fn define_name(s: &mut Session, p: &Json) -> Result<Json> {
         s.ui_requests.push(crate::UiRequest::Dialog("defineName".into(), json!({})));
         return ok();
     };
-    if !valid_name(&name) {
+    if !valid_name(&name) && str_param(p, "oldName") != Some(name.as_str()) {
         return Err(EngineError::Other("The name that you entered is not valid.".into()));
     }
     for n in [Some(name.as_str()), str_param(p, "oldName")].into_iter().flatten() {

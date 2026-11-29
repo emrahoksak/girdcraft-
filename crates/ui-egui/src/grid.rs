@@ -48,6 +48,7 @@ pub use editor::validation_arrow;
 use editor::{editor_slack, editor_width, list_picker_height};
 pub use geo::Geo;
 pub use interact::{follow_link, freeze_handles, point_move};
+pub(crate) use keyboard::{SHEET_KEY_FILTER, guard_sheet_focus};
 pub(crate) use quadrant::{QuadrantPaint, paint_quadrant};
 pub use selection::selection_fill;
 pub(crate) use selection::{SelectionPaintInput, paint_selection};
@@ -138,6 +139,8 @@ pub enum Drag {
     Select,
     Rows(u32),
     Cols(u32),
+    /// A Ctrl press can still deselect its target if the pointer releases inside it.
+    CtrlPending { clicked: RangeRef, active: CellRef },
     PointCells,
     /// Point mode over the row headers: the formula's reference runs from this row to the pointer.
     PointRows(u32),
@@ -333,6 +336,10 @@ pub struct GridState {
     pub filter_search: String,
     pub filter_matches: Option<Vec<usize>>,
     pub filter_buttons: Vec<egui::Id>,
+    /// A single search can narrow an unfiltered column. Edited choices persist across searches.
+    pub filter_narrow_search: bool,
+    pub filter_edited_search: Option<String>,
+    pub filter_checked_count: usize,
     pub context_menu: Option<Pos2>,
     /// The frame a right-click opened `context_menu` in: that click's own press doesn't close it.
     pub context_menu_frame: u64,
@@ -416,6 +423,8 @@ pub struct GridState {
     pub header_drag_base: Vec<String>,
     /// What the macro step editor shows on the grid (Check, debugging).
     pub macro_overlay: Option<crate::macro_editor::MacroOverlay>,
+    /// The sheet surface in this window, for first-pass keyboard focus routing.
+    pub(crate) widget_id: Option<egui::Id>,
 }
 
 /// Excel's keyboard selection modes, shown in the status bar. In Extend mode (F8) arrow keys and
@@ -469,6 +478,21 @@ impl GridState {
     pub fn set_selection_mode(&mut self, mode: SelectionMode) {
         self.selection_mode = mode;
         self.add_pending = None;
+    }
+
+    pub(crate) fn clear_filter_menu_state(&mut self) {
+        self.filter_checks = None;
+        self.filter_search.clear();
+        self.filter_matches = None;
+        self.filter_buttons.clear();
+        self.filter_narrow_search = false;
+        self.filter_edited_search = None;
+        self.filter_checked_count = 0;
+    }
+
+    pub(crate) fn close_filter_menu(&mut self) {
+        self.filter_menu = None;
+        self.clear_filter_menu_state();
     }
 }
 

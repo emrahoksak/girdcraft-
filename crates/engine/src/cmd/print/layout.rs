@@ -1,7 +1,7 @@
 use super::header_footer::HF_FIXED_SIDE_MARGIN;
 use super::{
-    Anchor, CellRef, Json, MAX_COLS, MAX_PAGES, MAX_ROWS, Orientation, PX_TO_PT, PageOrder, PrintSettings, RangeRef, Result, Sheet, Visibility,
-    Workbook, bad, bool_param, split_sheet, str_param,
+    Anchor, Borders, CellRef, Json, MAX_COLS, MAX_PAGES, MAX_ROWS, Orientation, PX_TO_PT, PageOrder, PatternType, PrintSettings, RangeRef, Result,
+    Sheet, Visibility, Workbook, bad, bool_param, split_sheet, str_param,
 };
 
 /// Cells in a page block above which only stored cells are visited (not every grid position).
@@ -113,11 +113,13 @@ fn split_areas(r: &str) -> Vec<&str> {
 
 /// The range a sheet prints: its print area, else the used range grown to cover drawing
 /// objects. `None` when there is nothing to print.
-pub fn print_range(sh: &Sheet) -> Option<RangeRef> {
+pub fn print_range(wb: &Workbook, sh: &Sheet) -> Option<RangeRef> {
     if let Some(a) = sh.print.print_area {
         return Some(trim_full(sh, a));
     }
-    let mut r = sh.used_range();
+    // The used range counts style-only empty cells, so a sheet whose last cells carry only a
+    // number format printed blank pages (#3367): print from the cells that print instead.
+    let mut r = sh.used_range().map(|u| printable_used_range(wb, sh, u));
     let mut grow = |a: &Anchor| {
         let x = sh.col_left(a.cell.col) + a.dx as f64;
         let y = sh.row_top(a.cell.row) + a.dy as f64;
@@ -137,6 +139,40 @@ pub fn print_range(sh: &Sheet) -> Option<RangeRef> {
     // Printing starts at A1 like Excel when the data starts nearby? Excel prints from the first
     // used cell; keep the used range as is.
     r
+}
+
+/// The used range cut down to the rows and columns holding a cell that would print (#3367): a
+/// value (`Sheet::value` reads a formula's result and a spill too), a visible fill or border, a
+/// checkbox — the cells `draw_block` draws. A cell whose style only sets a number format (or a
+/// font) prints nothing and no longer stretches the area over blank pages. When nothing prints,
+/// `full` stands: the old behavior, at worst one blank page.
+fn printable_used_range(wb: &Workbook, sh: &Sheet, full: RangeRef) -> RangeRef {
+    // Only stored cells carry a value or a style, so the walk stays on the store instead of
+    // every grid position of the used range, and the spill's own cells are visited alongside.
+    let prints = |cell: &gridcraft_model::Cell| {
+        !cell.value.is_empty()
+            || cell.formula.is_some()
+            || {
+                let st = wb.styles.get(cell.style);
+                st.fill.pattern != PatternType::None || st.borders != Borders::default() || st.num_fmt.as_str() == "checkbox"
+            }
+    };
+    let mut r: Option<RangeRef> = None;
+    let mut add = |c: CellRef| {
+        r = Some(match r {
+            Some(x) => x.union(&RangeRef::cell(c)),
+            None => RangeRef::cell(c),
+        });
+    };
+    for (c, cell) in sh.cells.iter_range(full) {
+        if prints(cell) {
+            add(c);
+        }
+    }
+    for c in sh.spill.range(full.start..=full.end).map(|(c, _)| *c) {
+        add(c);
+    }
+    r.unwrap_or(full)
 }
 
 /// Whole rows/columns are trimmed to the used range.
@@ -211,7 +247,7 @@ pub fn layout_sheet(wb: &Workbook, si: usize, opts: &PrintOptions, range_overrid
     }
     let area = match range_override {
         Some(r) => trim_full(sh, r),
-        None => print_range(sh).unwrap_or(RangeRef::cell(CellRef::new(0, 0))),
+        None => print_range(wb, sh).unwrap_or(RangeRef::cell(CellRef::new(0, 0))),
     };
     // A print area from a file or JSON can name coordinates past the grid; pagination walks every
     // line of the area (zero-height rows never fill a band), so it is held to the grid first.
@@ -345,7 +381,7 @@ pub fn layouts(wb: &Workbook, opts: &PrintOptions) -> Vec<SheetLayout> {
         }
         let areas: Vec<Option<RangeRef>> =
             if si == wb.active_sheet() && !opts.ranges.is_empty() { opts.ranges.iter().copied().map(Some).collect() } else { vec![None] };
-        if opts.all_sheets && areas == [None] && wb.sheet(si).is_some_and(|s| print_range(s).is_none()) {
+        if opts.all_sheets && areas == [None] && wb.sheet(si).is_some_and(|s| print_range(wb, s).is_none()) {
             continue;
         }
         for ovr in areas {

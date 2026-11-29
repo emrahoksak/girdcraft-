@@ -221,6 +221,14 @@ pub struct SheetProtection {
     pub delete_rows: bool,
     pub sort: bool,
     pub autofilter: bool,
+    /// Whether the sheet's scenarios may be added, replaced or deleted (`editScenarios`).
+    #[serde(default = "default_true")]
+    pub scenarios: bool,
+}
+
+/// The serde default of an allow-flag: absent means allowed, as the reader's flags do.
+fn default_true() -> bool {
+    true
 }
 
 /// Review › Allow Edit Ranges: cells that stay editable on a protected sheet, with or without a

@@ -108,14 +108,21 @@ fn serve_listener_with(listener: TcpListener, token: Arc<str>, ctx: egui::Contex
 }
 
 /// Read the connection's first line (at most [`control_auth::MAX_AUTH_LINE`] bytes, within
-/// `timeout` in total) and check the token. `true` when the peer may go on.
+/// `timeout` in total) and check it. The server opens with a nonce challenge, so a client proves
+/// the token with a MAC before the token goes on the wire and the reply carries the server's own
+/// MAC (#4573); an older client that sends the token first is still checked as before.
 #[allow(clippy::disallowed_methods)] // the desktop app (native only): wasm never runs it
 fn authenticate(reader: &mut BufReader<TcpStream>, out: &mut TcpStream, token: &str, timeout: Duration) -> bool {
     let deadline = Instant::now().checked_add(timeout).unwrap_or_else(Instant::now);
+    let nonce = control_auth::fresh_nonce();
+    let _ = writeln!(out, "{}", control_auth::challenge_line(&nonce));
+    let _ = out.flush();
     let mut first = Vec::new();
     let read = read_auth_line(reader, &mut first, deadline);
     let verdict = match (read, std::str::from_utf8(&first)) {
-        (Ok(()), Ok(line)) if line.ends_with('\n') => control_auth::check_first_line(line, token),
+        (Ok(()), Ok(line)) if line.ends_with('\n') => {
+            control_auth::check_proof_line(line, token, &nonce).or_else(|_| control_auth::check_first_line(line, token))
+        }
         _ => Err(json!({"ok": false, "error": "authentication required"})),
     };
     let allowed = verdict.is_ok();

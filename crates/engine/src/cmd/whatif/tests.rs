@@ -50,6 +50,20 @@ fn goal_seek_linear_and_nonlinear() {
 }
 
 #[test]
+fn goal_seek_reports_the_value_stored_with_precision_as_displayed() {
+    let mut s = s();
+    s.execute("cell.set", json!({"cell": "A1", "input": "0"})).unwrap();
+    s.execute("cell.set", json!({"cell": "B1", "input": "=A1"})).unwrap();
+    s.execute("home.numberFormat", json!({"range": "A1", "code": "0"})).unwrap();
+    s.execute("formulas.calculationOptions", json!({"precisionAsDisplayed": true})).unwrap();
+    let r = s.execute("data.goalSeek", json!({"set": "B1", "to": 1, "changing": "A1"})).unwrap();
+    assert_eq!(r["converged"], true, "{r}");
+    assert_eq!(n(&s, "A1"), 1.0, "{r}");
+    assert_eq!(r["value"].as_f64(), Some(n(&s, "A1")), "{r}");
+    assert_eq!(r["result"].as_f64(), Some(1.0), "{r}");
+}
+
+#[test]
 fn goal_seek_errors() {
     let mut s = s();
     s.execute("cell.set", json!({"cell": "A1", "input": "5"})).unwrap();
@@ -78,6 +92,30 @@ fn seek_unit() {
 }
 
 #[test]
+fn scenario_show_preserves_captured_formula_and_boolean_like_text() {
+    let mut s = s();
+    s.execute("cell.set", json!({"cell": "A1", "input": "'=1+1"})).unwrap();
+    s.execute("cell.set", json!({"cell": "B1", "input": "=ISFORMULA(A1)"})).unwrap();
+    s.execute("cell.set", json!({"cell": "C1", "input": "'TRUE"})).unwrap();
+    s.execute("cell.set", json!({"cell": "D1", "input": "'FALSE"})).unwrap();
+    s.execute("cell.set", json!({"cell": "E1", "input": "'0012"})).unwrap();
+    s.execute("data.scenarioAdd", json!({"name": "Captured", "changing": "A1,C1:E1"})).unwrap();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Before"]]})).unwrap();
+
+    s.execute("data.scenarioShow", json!({"name": "Captured"})).unwrap();
+
+    assert_eq!(v(&s, "A1"), Value::from("=1+1"));
+    assert_eq!(v(&s, "B1"), Value::Bool(false), "A1 must remain text to its dependent formula");
+    assert_eq!(v(&s, "C1"), Value::from("TRUE"));
+    assert_eq!(v(&s, "D1"), Value::from("FALSE"));
+    assert_eq!(n(&s, "E1"), 12.0);
+    let sh = s.doc().unwrap().wb.active().unwrap().clone();
+    for address in ["A1", "C1", "D1"] {
+        assert!(sh.cell(CellRef::parse(address).unwrap()).is_some_and(|cell| cell.formula.is_none()), "{address} must remain text");
+    }
+}
+
+#[test]
 fn scenario_show_restores_a_percentage_cells_stored_number() {
     let mut s = s();
     s.execute("home.numberFormat", json!({"range": "B2", "format": "Percentage"})).unwrap();
@@ -86,6 +124,28 @@ fn scenario_show_restores_a_percentage_cells_stored_number() {
     s.execute("cell.set", json!({"cell": "B2", "input": "9"})).unwrap();
     s.execute("data.scenarioShow", json!({"name": "Low"})).unwrap();
     assert_eq!(n(&s, "B2"), 0.05);
+}
+
+#[test]
+fn scenario_show_refuses_changing_cells_merged_after_capture() {
+    for (changing, merge) in [("A2", "A1:A2"), ("A1", "A1:A2"), ("B1", "A1:B1")] {
+        let mut s = s();
+        s.execute("range.setValues", json!({"range": "A1", "values": [[2], [10]]})).unwrap();
+        s.execute("data.scenarioAdd", json!({"name": "Captured", "changing": changing})).unwrap();
+        s.execute("home.mergeCells", json!({"range": merge})).unwrap();
+        s.execute("cell.set", json!({"cell": "C1", "input": "=A2*2"})).unwrap();
+        let (a1, a2, b1, c1) = (v(&s, "A1"), v(&s, "A2"), v(&s, "B1"), v(&s, "C1"));
+        assert!(s.execute("data.scenarioShow", json!({"name": "Captured"})).is_err(), "{changing} in {merge}");
+        assert_eq!((v(&s, "A1"), v(&s, "A2"), v(&s, "B1"), v(&s, "C1")), (a1, a2, b1, c1), "{changing} in {merge}");
+    }
+    // A merge elsewhere does not block the scenario.
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "A1", "values": [[2], [10]]})).unwrap();
+    s.execute("data.scenarioAdd", json!({"name": "Captured", "changing": "A2"})).unwrap();
+    s.execute("cell.set", json!({"cell": "A2", "input": "3"})).unwrap();
+    s.execute("home.mergeCells", json!({"range": "D1:E1"})).unwrap();
+    s.execute("data.scenarioShow", json!({"name": "Captured"})).unwrap();
+    assert_eq!(n(&s, "A2"), 10.0);
 }
 
 #[test]
@@ -169,6 +229,25 @@ fn data_tables() {
 }
 
 #[test]
+fn data_table_refuses_merged_result_cells() {
+    for merge in ["D4:E4", "E4:F4"] {
+        let mut s = s();
+        s.execute("range.setValues", json!({"range": "A1", "values": [[10, 20]]})).unwrap();
+        s.execute("range.setValues", json!({"range": "C3", "values": [["=$A$1+10*$B$1", 1, 2], [3, 777, null], [4, 999, 111]]})).unwrap();
+        s.execute("home.mergeCells", json!({"range": merge})).unwrap();
+        let before = s.execute("sheet.read", json!({"range": "C3:F5"})).unwrap();
+        assert!(s.execute("data.dataTable", json!({"range": "C3:E5", "rowInput": "A1", "columnInput": "B1"})).is_err(), "{merge}");
+        assert_eq!(s.execute("sheet.read", json!({"range": "C3:F5"})).unwrap(), before, "{merge}");
+    }
+    // A merge outside the table is fine.
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "A1", "values": [[10, 20]]})).unwrap();
+    s.execute("range.setValues", json!({"range": "C3", "values": [["=$A$1+10*$B$1", 1, 2], [3, 0, 0], [4, 0, 0]]})).unwrap();
+    s.execute("home.mergeCells", json!({"range": "G4:H4"})).unwrap();
+    s.execute("data.dataTable", json!({"range": "C3:E5", "rowInput": "A1", "columnInput": "B1"})).unwrap();
+}
+
+#[test]
 fn advanced_filter_in_place_and_copy() {
     let mut s = s();
     s.execute(
@@ -204,6 +283,22 @@ fn advanced_filter_in_place_and_copy() {
     assert_eq!(r["matched"], 4);
     // Overlap is rejected.
     assert!(s.execute("data.advancedFilter", json!({"range": "A1:B6", "criteria": "H1:I3", "copyTo": "B2"})).is_err());
+}
+
+#[test]
+fn advanced_filter_copy_selects_destination_headers_and_deduplicates_selected_fields() {
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Key", "Amount"], ["a", 10], ["a", 20]]})).unwrap();
+    s.execute("cell.set", json!({"cell": "G1", "input": "Key"})).unwrap();
+    s.execute("cell.set", json!({"cell": "H2", "input": "guard"})).unwrap();
+
+    let r = s.execute("data.advancedFilter", json!({"range": "A1:B3", "copyTo": "G1", "unique": true})).unwrap();
+
+    assert_eq!(r["matched"], 1);
+    assert_eq!(r["range"], "G1:G2");
+    assert_eq!(v(&s, "G1"), Value::from("Key"));
+    assert_eq!(v(&s, "G2"), Value::from("a"));
+    assert_eq!(v(&s, "H2"), Value::from("guard"));
 }
 
 #[test]
@@ -340,4 +435,351 @@ fn scenario_summary_counts_result_rows_in_its_cell_limit() {
     }
     let err = s.execute("data.scenarioSummary", json!({"resultCells": "C1:C255"})).unwrap_err().to_string();
     assert!(err.contains("too many cells"), "{err}");
+}
+
+#[test]
+fn advanced_filter_matches_headers_by_value_not_formatted_display() {
+    // Case 1: source text header `Code` formatted `0;0;0;"X"@` displays `XCode`, alongside literal `XCode`.
+    let mut s1 = s();
+    s1.execute("range.setValues", json!({"range": "A1", "values": [["Code", "XCode", "ID"], [1, 9, 101], [9, 1, 102]]})).unwrap();
+    s1.execute("home.numberFormat", json!({"range": "A1", "code": "0;0;0;\"X\"@"})).unwrap();
+    s1.execute("cell.set", json!({"cell": "E1", "input": "XCode"})).unwrap();
+    s1.execute("cell.set", json!({"cell": "E2", "input": "'=9"})).unwrap();
+    let r = s1.execute("data.advancedFilter", json!({"range": "A1:C3", "criteria": "E1:E2", "copyTo": "H1", "unique": false})).unwrap();
+    assert_eq!(r["matched"], 1);
+    assert_eq!(n(&s1, "J2"), 101.0);
+
+    // Case 2: source numeric header `7` formatted `00` displays `07`, alongside literal `07`.
+    let mut s2 = s();
+    s2.execute("range.setValues", json!({"range": "A1", "values": [[7, "'07", "ID"], [1, 9, 101], [9, 1, 102]]})).unwrap();
+    s2.execute("home.numberFormat", json!({"range": "A1", "code": "00"})).unwrap();
+    s2.execute("cell.set", json!({"cell": "E1", "input": "'07"})).unwrap();
+    s2.execute("cell.set", json!({"cell": "E2", "input": "'=9"})).unwrap();
+    let r = s2.execute("data.advancedFilter", json!({"range": "A1:C3", "criteria": "E1:E2", "copyTo": "H1", "unique": false})).unwrap();
+    assert_eq!(r["matched"], 1);
+    assert_eq!(n(&s2, "J2"), 101.0);
+
+    // Case 3: criterion text header `Code` formatted `0;0;0;"X"@` displays `XCode`.
+    let mut s3 = s();
+    s3.execute("range.setValues", json!({"range": "A1", "values": [["Code", "XCode", "ID"], [1, 9, 101], [9, 1, 102]]})).unwrap();
+    s3.execute("cell.set", json!({"cell": "E1", "input": "Code"})).unwrap();
+    s3.execute("home.numberFormat", json!({"range": "E1", "code": "0;0;0;\"X\"@"})).unwrap();
+    s3.execute("cell.set", json!({"cell": "E2", "input": "'=9"})).unwrap();
+    let r = s3.execute("data.advancedFilter", json!({"range": "A1:C3", "criteria": "E1:E2", "copyTo": "H1", "unique": false})).unwrap();
+    assert_eq!(r["matched"], 1);
+    assert_eq!(n(&s3, "J2"), 102.0);
+
+    // Case 4: criterion numeric header `7` formatted `00` displays `07`, alongside source `7` and `07`.
+    let mut s4 = s();
+    s4.execute("range.setValues", json!({"range": "A1", "values": [[7, "'07", "ID"], [1, 9, 101], [9, 1, 102]]})).unwrap();
+    s4.execute("cell.set", json!({"cell": "E1", "input": "7"})).unwrap();
+    s4.execute("home.numberFormat", json!({"range": "E1", "code": "00"})).unwrap();
+    s4.execute("cell.set", json!({"cell": "E2", "input": "'=9"})).unwrap();
+    let r = s4.execute("data.advancedFilter", json!({"range": "A1:C3", "criteria": "E1:E2", "copyTo": "H1", "unique": false})).unwrap();
+    assert_eq!(r["matched"], 1);
+    assert_eq!(n(&s4, "J2"), 102.0);
+
+    // Case 5: source header `Code` hidden by format `;;;` still matches criterion `Code`.
+    let mut s5 = s();
+    s5.execute("range.setValues", json!({"range": "A1", "values": [["Code", "ID"], [9, 102]]})).unwrap();
+    s5.execute("home.numberFormat", json!({"range": "A1", "code": ";;;"})).unwrap();
+    s5.execute("cell.set", json!({"cell": "E1", "input": "Code"})).unwrap();
+    s5.execute("cell.set", json!({"cell": "E2", "input": "'=9"})).unwrap();
+    let r = s5.execute("data.advancedFilter", json!({"range": "A1:B2", "criteria": "E1:E2", "copyTo": "H1", "unique": false})).unwrap();
+    assert_eq!(r["matched"], 1);
+    assert_eq!(n(&s5, "I2"), 102.0);
+
+    // Case 6: numeric headers too long for General's 11-character width stay distinct, though
+    // both show `1.23457E+11` in a cell.
+    let mut s6 = s();
+    s6.execute("cell.set", json!({"cell": "A1", "input": "123456789012"})).unwrap();
+    s6.execute("cell.set", json!({"cell": "B1", "input": "123456789013"})).unwrap();
+    s6.execute("cell.set", json!({"cell": "C1", "input": "ID"})).unwrap();
+    s6.execute("range.setValues", json!({"range": "A2", "values": [[9, 1, 101], [1, 9, 102]]})).unwrap();
+    s6.execute("cell.set", json!({"cell": "E1", "input": "123456789013"})).unwrap();
+    s6.execute("cell.set", json!({"cell": "E2", "input": "'=9"})).unwrap();
+    let r = s6.execute("data.advancedFilter", json!({"range": "A1:C3", "criteria": "E1:E2", "copyTo": "H1", "unique": false})).unwrap();
+    assert_eq!(r["matched"], 1);
+    assert_eq!(n(&s6, "J2"), 102.0);
+}
+
+#[test]
+fn consolidate_propagates_source_errors_in_arithmetic_modes() {
+    let mut s = s();
+    s.execute("cell.set", json!({"cell": "A1", "input": "=NA()"})).unwrap();
+    s.execute("cell.set", json!({"cell": "B1", "input": "10"})).unwrap();
+    for func in ["sum", "average", "max", "min", "product"] {
+        s.execute(
+            "data.consolidate",
+            json!({"sources": ["Sheet1!A1", "Sheet1!B1"], "destination": "D1", "function": func, "topRow": false, "leftColumn": false}),
+        )
+        .unwrap();
+        assert_eq!(v(&s, "D1"), Value::Error(gridcraft_core::CellError::NA), "function {func} should propagate #N/A");
+    }
+    s.execute(
+        "data.consolidate",
+        json!({"sources": ["Sheet1!A1", "Sheet1!B1"], "destination": "D1", "function": "count", "topRow": false, "leftColumn": false}),
+    )
+    .unwrap();
+    assert_eq!(n(&s, "D1"), 2.0);
+    s.execute(
+        "data.consolidate",
+        json!({"sources": ["Sheet1!A1", "Sheet1!B1"], "destination": "D1", "function": "countNums", "topRow": false, "leftColumn": false}),
+    )
+    .unwrap();
+    assert_eq!(n(&s, "D1"), 1.0);
+
+    s.execute("cell.set", json!({"cell": "A2", "input": "=1/0"})).unwrap();
+    s.execute("cell.set", json!({"cell": "B2", "input": "0"})).unwrap();
+    for func in ["sum", "average", "max", "min", "product"] {
+        s.execute(
+            "data.consolidate",
+            json!({"sources": ["Sheet1!A2", "Sheet1!B2"], "destination": "D2", "function": func, "topRow": false, "leftColumn": false}),
+        )
+        .unwrap();
+        assert_eq!(v(&s, "D2"), Value::Error(gridcraft_core::CellError::Div0), "function {func} should propagate #DIV/0!");
+    }
+}
+
+/// The #4178 fixture: three records, header-only output at F1:G1 and a count over the output.
+fn stale_extract_fixture() -> Session {
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Label", "ID"], ["Keep", 101], ["Other", 102], ["Other", 103]]})).unwrap();
+    s.execute("range.setValues", json!({"range": "F1", "values": [["Label", "ID"]]})).unwrap();
+    s.execute("cell.set", json!({"cell": "D1", "input": "Label"})).unwrap();
+    s.execute("cell.set", json!({"cell": "J1", "input": "=COUNT(G2:G4)"})).unwrap();
+    s
+}
+
+fn extract_to_f1(s: &mut Session) -> serde_json::Value {
+    s.execute("data.advancedFilter", json!({"range": "A1:B4", "criteria": "D1:D2", "copyTo": "F1:G1", "unique": false})).unwrap()
+}
+
+#[test]
+fn advanced_filter_copy_clears_rows_a_shorter_repeat_no_longer_fills() {
+    let mut s = stale_extract_fixture();
+    assert_eq!(extract_to_f1(&mut s)["matched"], 3);
+    assert_eq!(n(&s, "J1"), 3.0);
+    s.execute("cell.set", json!({"cell": "D2", "input": "=\"=Keep\""})).unwrap();
+    let r = extract_to_f1(&mut s);
+    assert_eq!((r["matched"].clone(), r["range"].clone()), (json!(1), json!("F1:G2")));
+    assert_eq!(n(&s, "G2"), 101.0);
+    for a in ["F3", "G3", "F4", "G4"] {
+        assert_eq!(v(&s, a), Value::Empty, "{a} held a row of the earlier extract");
+    }
+    assert_eq!(n(&s, "J1"), 1.0);
+    s.execute("cell.set", json!({"cell": "D2", "input": "=\"=Missing\""})).unwrap();
+    assert_eq!(extract_to_f1(&mut s)["range"], "F1:G1");
+    assert_eq!(v(&s, "F1"), Value::from("Label"));
+    assert_eq!(v(&s, "G2"), Value::Empty);
+    assert_eq!(n(&s, "J1"), 0.0);
+}
+
+fn copy_list_to_f1(s: &mut Session, range: &str) {
+    s.execute("data.advancedFilter", json!({"range": range, "copyTo": "F1", "unique": false})).unwrap();
+}
+
+#[test]
+fn advanced_filter_stale_clear_follows_a_list_made_shorter() {
+    let mut s = stale_extract_fixture();
+    copy_list_to_f1(&mut s, "A1:B4");
+    assert_eq!(n(&s, "J1"), 3.0);
+    copy_list_to_f1(&mut s, "A1:B2");
+    assert_eq!(n(&s, "G2"), 101.0);
+    for a in ["F3", "G3", "F4", "G4"] {
+        assert_eq!(v(&s, a), Value::Empty, "{a} held a row of the taller extract");
+    }
+    assert_eq!(n(&s, "J1"), 1.0);
+}
+
+#[test]
+fn advanced_filter_stale_clear_follows_a_list_made_narrower() {
+    let mut s = stale_extract_fixture();
+    copy_list_to_f1(&mut s, "A1:B4");
+    copy_list_to_f1(&mut s, "A1:A4");
+    assert_eq!(v(&s, "F4"), Value::from("Other"));
+    for a in ["G1", "G2", "G3", "G4"] {
+        assert_eq!(v(&s, a), Value::Empty, "{a} held a column of the wider extract");
+    }
+    assert_eq!(n(&s, "J1"), 0.0);
+}
+
+#[test]
+fn advanced_filter_stale_clear_leaves_criteria_inside_the_recorded_range() {
+    let mut s = stale_extract_fixture();
+    copy_list_to_f1(&mut s, "A1:B4");
+    s.execute("range.setValues", json!({"range": "F6", "values": [["Label"], ["Keep"]]})).unwrap();
+    let names = &mut std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb).names;
+    names.iter_mut().find(|n| n.name == "_xlnm.Extract").unwrap().formula = "Sheet1!$F$1:$G$9".into();
+    s.execute("data.advancedFilter", json!({"range": "A1:B4", "criteria": "F6:F7", "copyTo": "F1", "unique": false})).unwrap();
+    assert_eq!(v(&s, "F7"), Value::from("Keep"), "the criteria survive");
+    assert_eq!(n(&s, "G2"), 101.0);
+}
+
+#[test]
+fn advanced_filter_stale_clear_skips_an_extract_rows_were_inserted_into() {
+    let mut s = stale_extract_fixture();
+    copy_list_to_f1(&mut s, "A1:B4");
+    s.execute("home.insertRows", json!({"rows": "3:3"})).unwrap();
+    s.execute("cell.set", json!({"cell": "F3", "input": "Mine"})).unwrap();
+    copy_list_to_f1(&mut s, "A1:B2");
+    assert_eq!(n(&s, "G2"), 101.0);
+    assert_eq!(v(&s, "F3"), Value::from("Mine"), "a row typed into after an insert is not the extract's");
+}
+
+#[test]
+fn advanced_filter_stale_clear_skips_an_extract_rows_were_deleted_from() {
+    let mut s = stale_extract_fixture();
+    copy_list_to_f1(&mut s, "A1:B4");
+    s.execute("home.deleteRows", json!({"rows": "4:4"})).unwrap();
+    s.execute("cell.set", json!({"cell": "F4", "input": "Mine"})).unwrap();
+    copy_list_to_f1(&mut s, "A1:B2");
+    assert_eq!(v(&s, "F4"), Value::from("Mine"));
+}
+
+#[test]
+fn advanced_filter_stale_clear_stays_off_after_an_insert_then_a_delete() {
+    // The delete brings the recorded range back to its old size, but row 3 is still the inserted one.
+    let mut s = stale_extract_fixture();
+    copy_list_to_f1(&mut s, "A1:B4");
+    s.execute("home.insertRows", json!({"rows": "3:3"})).unwrap();
+    s.execute("cell.set", json!({"cell": "F3", "input": "Mine"})).unwrap();
+    s.execute("home.deleteRows", json!({"rows": "5:5"})).unwrap();
+    copy_list_to_f1(&mut s, "A1:B2");
+    assert_eq!(v(&s, "F3"), Value::from("Mine"));
+}
+
+#[test]
+fn advanced_filter_stale_clear_survives_a_sheet_rename_and_an_insert_below() {
+    let mut s = stale_extract_fixture();
+    copy_list_to_f1(&mut s, "A1:B4");
+    s.execute("sheet.rename", json!({"name": "Data"})).unwrap();
+    s.execute("home.insertRows", json!({"rows": "9:9"})).unwrap();
+    copy_list_to_f1(&mut s, "A1:B2");
+    for a in ["F3", "G3", "F4", "G4"] {
+        assert_eq!(v(&s, a), Value::Empty, "{a} held a row of the earlier extract");
+    }
+}
+
+#[test]
+fn advanced_filter_undoing_an_insert_brings_the_recorded_extract_back() {
+    let mut s = stale_extract_fixture();
+    copy_list_to_f1(&mut s, "A1:B4");
+    s.execute("home.insertRows", json!({"rows": "3:3"})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    copy_list_to_f1(&mut s, "A1:B2");
+    assert_eq!(v(&s, "G4"), Value::Empty);
+}
+
+#[test]
+fn advanced_filter_stale_clear_keeps_cells_no_extract_wrote() {
+    let mut s = stale_extract_fixture();
+    extract_to_f1(&mut s);
+    for (cell, text) in [("F5", "Below"), ("H2", "Beside")] {
+        s.execute("cell.set", json!({"cell": cell, "input": text})).unwrap();
+    }
+    s.execute("cell.set", json!({"cell": "D2", "input": "=\"=Keep\""})).unwrap();
+    extract_to_f1(&mut s);
+    assert_eq!(v(&s, "F3"), Value::Empty);
+    assert_eq!(v(&s, "F5"), Value::from("Below"));
+    assert_eq!(v(&s, "H2"), Value::from("Beside"));
+    // Another destination leaves the earlier extract alone.
+    s.execute("data.advancedFilter", json!({"range": "A1:B4", "criteria": "D1:D2", "copyTo": "L1"})).unwrap();
+    assert_eq!(n(&s, "G2"), 101.0);
+    assert_eq!(v(&s, "F1"), Value::from("Label"));
+}
+
+#[test]
+fn advanced_filter_stale_clear_undoes_and_survives_an_xlsx_reopen() {
+    let mut s = stale_extract_fixture();
+    extract_to_f1(&mut s);
+    s.execute("cell.set", json!({"cell": "D2", "input": "=\"=Keep\""})).unwrap();
+    extract_to_f1(&mut s);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(n(&s, "G4"), 103.0, "undo brings the earlier rows back");
+    // Saved after the three-row extract and reopened, the shorter repeat still clears.
+    let wb = (*s.doc().unwrap().wb).clone();
+    let (back, _) = gridcraft_xlsx::read_xlsx(&gridcraft_xlsx::write_xlsx(&wb).unwrap()).unwrap();
+    let mut t = Session::new();
+    t.add_document(crate::DocState::new(back, None, "Book".into(), crate::Trust::FromFile));
+    extract_to_f1(&mut t);
+    assert_eq!(n(&t, "G2"), 101.0);
+    assert_eq!(v(&t, "G3"), Value::Empty);
+    assert_eq!(n(&t, "J1"), 1.0);
+}
+
+#[test]
+fn advanced_filter_ignores_a_recorded_extract_an_extract_here_could_not_have_written() {
+    for recorded in ["Sheet1!$F$2:$G$4", "Other!$F$1:$G$4", "Sheet1!F1:", "Sheet1!$F$1:$Q"] {
+        let mut s = stale_extract_fixture();
+        s.execute("range.setValues", json!({"range": "F2", "values": [["Mine", 1], ["Mine", 2], ["Mine", 3]]})).unwrap();
+        s.execute("cell.set", json!({"cell": "H3", "input": "Mine"})).unwrap();
+        let names = &mut std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb).names;
+        names.push(gridcraft_model::DefinedName {
+            name: "_xlnm.Extract".into(),
+            scope: Some(0),
+            formula: recorded.into(),
+            comment: String::new(),
+            hidden: true,
+        });
+        s.execute("cell.set", json!({"cell": "D2", "input": "=\"=Keep\""})).unwrap();
+        extract_to_f1(&mut s);
+        assert_eq!(n(&s, "G3"), 2.0, "{recorded}: a recorded range that doesn't fit is not cleared");
+        assert_eq!(v(&s, "H3"), Value::from("Mine"), "{recorded}");
+    }
+}
+
+/// #3853: a scenario's changing cells move with inserted and deleted rows and columns, as the
+/// formulas that read them do, so Show writes to the moved input and leaves a value entered at
+/// the old address alone.
+#[test]
+fn scenario_changing_cells_follow_structural_edits() {
+    let changing = |s: &mut Session| -> Vec<String> {
+        let l = s.execute("data.scenarioManager", json!({"sheet": "*"})).unwrap();
+        l["scenarios"].as_array().unwrap().iter().map(|x| x["changing"].as_str().unwrap().to_string()).collect()
+    };
+    // (edit, the input's new address, the result's new address)
+    for (cmd, params, input, result) in [
+        ("home.insertRows", json!({"rows": "3:3"}), "C4", "H9"),
+        ("home.insertColumns", json!({"cols": "C:C"}), "D3", "I8"),
+        ("home.deleteRows", json!({"rows": "2:2"}), "C2", "H7"),
+        ("home.deleteColumns", json!({"cols": "B:B"}), "B3", "G8"),
+    ] {
+        let mut s = s();
+        s.execute("cell.set", json!({"cell": "C3", "input": "10"})).unwrap();
+        s.execute("cell.set", json!({"cell": "H8", "input": "=C3*2"})).unwrap();
+        s.execute("data.scenarioAdd", json!({"name": "High", "changing": "C3", "values": [100]})).unwrap();
+        s.execute(cmd, params).unwrap();
+        assert_eq!(changing(&mut s), [input], "{cmd}");
+        s.execute("cell.set", json!({"cell": "C3", "input": "777"})).unwrap();
+        s.execute("data.scenarioShow", json!({"name": "High"})).unwrap();
+        assert_eq!((n(&s, input), n(&s, result), n(&s, "C3")), (100.0, 200.0, 777.0), "{cmd}");
+        // Undoing the edit puts the scenario back with it.
+        for _ in 0..3 {
+            s.execute("edit.undo", json!({})).unwrap();
+        }
+        assert_eq!(changing(&mut s), ["C3"], "{cmd}: undone");
+    }
+}
+
+/// A changing cell the edit deletes goes with its value; a scenario left with none goes; an
+/// edit on another sheet doesn't touch the scenario.
+#[test]
+fn deleting_a_changing_cell_drops_it_from_the_scenario() {
+    let mut s = s();
+    s.execute("data.scenarioAdd", json!({"name": "Two", "changing": "B2,B5", "values": [1, 2]})).unwrap();
+    s.execute("data.scenarioAdd", json!({"name": "One", "changing": "B2", "values": [9]})).unwrap();
+    s.execute("home.deleteRows", json!({"rows": "2:2"})).unwrap();
+    let l = s.execute("data.scenarioManager", json!({"sheet": "*"})).unwrap();
+    let got: Vec<(String, String, serde_json::Value)> = l["scenarios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| (x["name"].as_str().unwrap().into(), x["changing"].as_str().unwrap().into(), x["values"].clone()))
+        .collect();
+    assert_eq!(got, [("Two".to_string(), "B4".to_string(), json!([2]))]);
+    s.execute("home.insertSheet", json!({"name": "Other"})).unwrap();
+    s.execute("home.insertRows", json!({"rows": "1:1"})).unwrap();
+    let l = s.execute("data.scenarioManager", json!({"sheet": "*"})).unwrap();
+    assert_eq!(l["scenarios"][0]["changing"], "B4", "an edit on another sheet");
 }

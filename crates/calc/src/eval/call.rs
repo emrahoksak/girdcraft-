@@ -1,4 +1,4 @@
-use super::array::{Acc, Agg, zip2, zip3};
+use super::array::{Acc, Agg, broadcast_dim, broadcast_len, zip2, zip3};
 use super::format::same_kind;
 use super::special::{ev_shape, resized_sum_range, resizes_sum_range};
 use super::{Area, Arg, Array, CellError, Ev, Evaluator, Expr, FnCtx, Lambda, Pipe, Value, compare, err};
@@ -19,21 +19,7 @@ impl<'h> Evaluator<'h> {
     pub(super) fn call(&mut self, name: &str, args: &[Expr]) -> Ev {
         match name {
             "IF" => self.if_call(args),
-            "IFS" => {
-                if args.len() < 2 || !args.len().is_multiple_of(2) {
-                    return err(CellError::Value);
-                }
-                for pair in args.chunks(2) {
-                    let [c, v] = pair else { break };
-                    let cv = self.value(c);
-                    match cv.scalar().to_bool() {
-                        Ok(true) => return self.eval(v),
-                        Ok(false) => {}
-                        Err(e) => return err(e),
-                    }
-                }
-                err(CellError::NA)
-            }
+            "IFS" => self.ifs_call(args),
             "IFERROR" | "IFNA" => self.if_error_call(name, args),
             "CHOOSE" => self.choose_call(args),
             "SWITCH" => self.switch_call(args),
@@ -176,6 +162,61 @@ impl<'h> Evaluator<'h> {
             },
             Err(error) => err(error),
         }
+    }
+
+    fn ifs_call(&mut self, args: &[Expr]) -> Ev {
+        if args.len() < 2 || !args.len().is_multiple_of(2) {
+            return err(CellError::Value);
+        }
+        let pairs = args.as_chunks::<2>().0;
+        for (index, [condition, result]) in pairs.iter().enumerate() {
+            let condition = self.value(condition);
+            if matches!(condition, Value::Array(_)) {
+                return self.ifs_array(condition, &pairs[index..]);
+            }
+            match condition.to_bool() {
+                Ok(true) => return self.eval(result),
+                Ok(false) => {}
+                Err(error) => return err(error),
+            }
+        }
+        err(CellError::NA)
+    }
+
+    fn ifs_array(&mut self, first_condition: Value, pairs: &[[Expr; 2]]) -> Ev {
+        let mut conditions = pairs.iter();
+        let Some([_, first_result]) = conditions.next() else { return err(CellError::Value) };
+        let mut values = Vec::with_capacity(pairs.len());
+        values.push((first_condition, self.value(first_result)));
+        for [condition, result] in conditions {
+            values.push((self.value(condition), self.value(result)));
+        }
+        let dims = |value: &Value| match value {
+            Value::Array(array) => (array.rows, array.cols),
+            _ => (1, 1),
+        };
+        let (rows, cols) = values.iter().flat_map(|(c, r)| [dims(c), dims(r)])
+            .fold((1, 1), |(rows, cols), (r, c)| (broadcast_dim(rows, r), broadcast_dim(cols, c)));
+        let Some(size) = broadcast_len(rows, cols) else { return err(CellError::Num) };
+        if !self.spend((size as u64).saturating_mul(values.len() as u64)) {
+            return err(CellError::Calc);
+        }
+        let get = |value: &Value, row, col| match value {
+            Value::Array(array) => array.get_broadcast(row, col),
+            _ => value.clone(),
+        };
+        let mut data = Vec::with_capacity(size);
+        for row in 0..rows {
+            for col in 0..cols {
+                let result = values.iter().find_map(|(condition, result)| match get(condition, row, col).to_bool() {
+                    Ok(false) => None,
+                    Ok(true) => Some(get(result, row, col)),
+                    Err(error) => Some(Value::Error(error)),
+                });
+                data.push(result.unwrap_or(Value::Error(CellError::NA)));
+            }
+        }
+        Ev::V(Value::from(Array { rows, cols, data }))
     }
 
     fn if_error_call(&mut self, name: &str, args: &[Expr]) -> Ev {

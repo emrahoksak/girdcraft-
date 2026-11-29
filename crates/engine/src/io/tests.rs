@@ -15,7 +15,7 @@ fn book(rtl: bool, cells: &[(&str, gridcraft_core::Value, gridcraft_model::HAlig
 
 fn copied(wb: &Workbook, range: &str) -> String {
     let r = RangeRef::parse(range).unwrap();
-    range_html(wb, 0, r, &crate::display::range_text(wb, 0, r)).unwrap()
+    range_html(wb, 0, r, &crate::display::range_text(wb, 0, r).unwrap()).unwrap()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -143,6 +143,7 @@ fn html_export_embeds_images_as_data_uris() {
         data: vec![1, 2, 3].into(),
         mime: "image/png".into(),
         alt: "a \"logo\"".into(),
+        macro_: String::new(),
     });
     let html = to_html(&wb, 0).unwrap();
     assert!(
@@ -165,6 +166,7 @@ fn html_export_places_images_at_their_anchor_using_sheet_geometry() {
         data: vec![1].into(),
         mime: "image/png".into(),
         alt: String::new(),
+        macro_: String::new(),
     });
     sh.set_value(CellRef::new(1, 1), gridcraft_core::Value::Number(1.0));
     let html = to_html(&wb, 0).unwrap();
@@ -191,6 +193,7 @@ fn book_with_picture(anchor: &str, cell_at: (u32, u32)) -> Workbook {
         data: vec![1].into(),
         mime: "image/png".into(),
         alt: String::new(),
+        macro_: String::new(),
     });
     wb
 }
@@ -920,6 +923,22 @@ fn a_web_page_table_opens_after_a_leading_comment_and_keeps_nonbreaking_spaces()
     assert_eq!(sh.value(CellRef::parse("B1").unwrap()), gridcraft_core::Value::text("a b"));
 }
 
+#[test]
+fn html_import_preserves_outer_cells_and_rows_after_nested_table() {
+    let page = "<!doctype html>\n<table>\n  <tr><td>Start</td><td>11</td></tr>\n  <tr><td>Container<table><tr><td>Inner</td></tr></table></td><td>22</td></tr>\n  <tr><td>After inner table</td><td>33</td></tr>\n</table>";
+    let (wb, warnings) = open_bytes("nested.html", page.as_bytes()).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let sh = wb.sheet(0).unwrap();
+    let v = |a: &str| sh.value(CellRef::parse(a).unwrap());
+    assert_eq!(v("A1"), gridcraft_core::Value::text("Start"));
+    assert_eq!(v("B1"), gridcraft_core::Value::number(11.0));
+    assert_eq!(v("A2"), gridcraft_core::Value::text("Container"));
+    assert_eq!(v("B2"), gridcraft_core::Value::number(22.0));
+    assert_eq!(v("A3"), gridcraft_core::Value::text("Inner"));
+    assert_eq!(v("A4"), gridcraft_core::Value::text("After inner table"));
+    assert_eq!(v("B4"), gridcraft_core::Value::number(33.0));
+}
+
 /// A small SYLK file written the way spreadsheets export one: a header, number formats, column
 /// widths, cells that carry on from the last row or column, formulas in R1C1 and a shared formula.
 const SYLK: &str = "ID;PTEST;N;E\r\nP;PGeneral\r\nP;P0.00\r\nP;Pyyyy\\-mm\\-dd\r\nF;W1 1 18\r\nF;W2 3 9\r\nB;Y5;X7\r\n\
@@ -996,6 +1015,43 @@ fn sylk_rejects_other_files_and_survives_damage() {
     assert_eq!(sh.cells.iter().count(), 2, "{:?}", sh.cells.iter().collect::<Vec<_>>());
     assert_eq!(sh.value(CellRef::parse("A3").unwrap()), gridcraft_core::Value::Text("1e999".into()));
     assert_eq!(warnings.len(), 1, "skipped records are reported: {warnings:?}");
+}
+
+/// #4360: Excel marks a SYLK file written with the 1904 date system in the options record's `V`
+/// field (`V4`; `V0` is the 1900 system). Reading that field keeps the dates the file shows, and
+/// saving as XLSX keeps the calendar, instead of moving every date back 1,462 days.
+#[test]
+fn sylk_options_record_keeps_the_1904_calendar() {
+    // A1 is 2020-02-29 12:00 in the 1904 system; B1 is a plain number beside it.
+    let text = b"ID;P\r\nO;L;D;V4;K47;G100 0.001\r\nB;Y1;X5\r\nP;Pyyyy\\-mm\\-dd hh:mm\r\nF;P0;Y1;X1\r\n\
+C;Y1;X1;K42428.5\r\nC;X2;K17.5\r\nC;X3;EYEAR(RC[-2])\r\nC;X4;EMONTH(RC[-3])\r\nC;X5;EDAY(RC[-4])\r\nE\r\n";
+    let (mut wb, warnings) = open_bytes("1904.slk", text).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(wb.date_system, gridcraft_core::DateSystem::D1904);
+    gridcraft_calc::Calc::new().recalc_all(&mut wb);
+    let sh = wb.sheet(0).unwrap();
+    let at = |a: &str| CellRef::parse(a).unwrap();
+    assert_eq!(sh.value(at("A1")), gridcraft_core::Value::Number(42428.5), "the serial is kept");
+    let fmt = wb.styles.get(sh.style_id(at("A1"))).num_fmt.0.to_string();
+    assert_eq!(crate::display::format(&sh.value(at("A1")), &fmt, &wb).text, "2020-02-29 12:00");
+    assert_eq!(sh.value(at("C1")), gridcraft_core::Value::Number(2020.0));
+    assert_eq!(sh.value(at("D1")), gridcraft_core::Value::Number(2.0));
+    assert_eq!(sh.value(at("E1")), gridcraft_core::Value::Number(29.0));
+    // Saving as XLSX keeps the calendar, so Excel reopens the represented date.
+    let bytes = gridcraft_xlsx::write_xlsx(&wb).unwrap();
+    let (back, _) = gridcraft_xlsx::read_xlsx(&bytes).unwrap();
+    assert_eq!(back.date_system, gridcraft_core::DateSystem::D1904);
+
+    // A UTF-8 BOM before the ID record doesn't hide the option.
+    let mut bom = b"\xEF\xBB\xBF".to_vec();
+    bom.extend_from_slice(text);
+    let (wb, _) = open_bytes("bom.slk", &bom).unwrap();
+    assert_eq!(wb.date_system, gridcraft_core::DateSystem::D1904);
+
+    // The 1900 control record (`V0`) keeps the default calendar.
+    let text_1900 = String::from_utf8_lossy(text).replace("V4", "V0");
+    let (wb, _) = open_bytes("1900.slk", text_1900.as_bytes()).unwrap();
+    assert_eq!(wb.date_system, gridcraft_core::DateSystem::D1900);
 }
 
 #[test]

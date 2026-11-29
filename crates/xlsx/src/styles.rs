@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 
 use gridcraft_model::style::{DxfStated, Protection};
 use gridcraft_model::{
-    Alignment, BorderLine, BorderStyle, Borders, Color, Fill, Font, HAlign, NumFmt, PatternType, ReadingOrder, Style, Underline, VAlign, VertAlign,
-    Workbook,
+    Alignment, BorderLine, BorderStyle, Borders, Color, Fill, Font, HAlign, NumFmt, PatternType, ReadingOrder, Style, TableStyle, Underline, VAlign,
+    VertAlign, Workbook,
 };
 
 use crate::tables::{INDEXED, builtin_format, builtin_id};
@@ -25,11 +25,21 @@ pub struct StylesIn {
     pub xfs: Vec<Style>,
     /// Differential formats (`dxfs`) in file order.
     pub dxfs: Vec<Style>,
+    pub dxf_filter_colors: Vec<DxfFilterColors>,
     pub palette: Vec<u32>,
     /// Named cell styles (`cellStyles` with their `cellStyleXfs`).
     pub named: Vec<(String, Style)>,
+    /// Named custom table styles (`tableStyles`), their elements resolved against `dxfs`.
+    pub table_styles: Vec<TableStyle>,
     /// Custom number formats (`numFmts`) by id.
     pub num_fmts: HashMap<u32, String>,
+}
+
+/// A differential format's AutoFilter swatches, in the same order as `StylesIn::dxfs`.
+#[derive(Debug)]
+pub struct DxfFilterColors {
+    pub fill: Color,
+    pub font: Option<Color>,
 }
 
 pub fn read_color(e: &El, palette: &[u32]) -> Color {
@@ -413,8 +423,49 @@ pub fn read_styles(root: &El, checkboxes: &[bool], minor_font: &str) -> StylesIn
     }
     // Inline dxf format codes are interned: a code repeated by many dxfs is one allocation.
     let mut inline_fmts = HashMap::new();
-    let dxfs = root.child("dxfs").map(|d| d.kids("dxf").map(|x| read_dxf(x, &palette, &shared_fmts, &mut inline_fmts)).collect()).unwrap_or_default();
-    StylesIn { xfs, dxfs, palette, named, num_fmts: fmts }
+    let (dxfs, dxf_filter_colors): (Vec<Style>, Vec<DxfFilterColors>) = root
+        .child("dxfs")
+        .map(|d| {
+            d.kids("dxf")
+                .map(|x| {
+                    let style = read_dxf(x, &palette, &shared_fmts, &mut inline_fmts);
+                    let colors = DxfFilterColors {
+                        fill: dxf_filter_fill(x, &palette, style.fill.fg),
+                        font: x.child("font").and_then(|font| font.child("color")).map(|_| style.font.color),
+                    };
+                    (style, colors)
+                })
+                .unzip()
+        })
+        .unwrap_or_default();
+    let table_styles = root.child("tableStyles").map(|t| t.kids("tableStyle").map(|t| read_table_style(t, &dxfs)).collect()).unwrap_or_default();
+    StylesIn { xfs, dxfs, dxf_filter_colors, palette, named, table_styles, num_fmts: fmts }
+}
+
+/// One `<tableStyle>` of `<tableStyles>`: its name and, per `<tableStyleElement>`, the element
+/// type and the differential format its `dxfId` names. A `dxfId` that names no format read (the
+/// list is the file's, so this means a malformed file) reads as an element without a format.
+fn read_table_style(t: &El, dxfs: &[Style]) -> TableStyle {
+    let name = t.attr("name").unwrap_or_default().to_string();
+    let elements = t
+        .kids("tableStyleElement")
+        .map(|e| {
+            let ty = e.attr("type").unwrap_or_default().to_string();
+            let dxf = e.attr_u32("dxfId").and_then(|i| dxfs.get(i as usize)).cloned();
+            (ty, dxf)
+        })
+        .collect();
+    TableStyle { name, elements }
+}
+
+/// AutoFilter selects the saved foreground swatch, even when a conditional format uses background.
+fn dxf_filter_fill(dxf: &El, palette: &[u32], fallback: Color) -> Color {
+    let Some(pattern) = dxf.child("fill").and_then(|fill| fill.child("patternFill")) else { return fallback };
+    if !matches!(pattern.attr("patternType"), None | Some("solid")) {
+        return fallback;
+    }
+    let foreground = opt_color(pattern.child("fgColor"), palette);
+    if foreground == Color::Auto { fallback } else { foreground }
 }
 
 /// One differential format (`dxf`): the style it sets over a cell's own.
@@ -556,7 +607,9 @@ fn fill_xml(f: &Fill, dxf: bool) -> String {
     let mut s = format!("<fill><patternFill patternType=\"{}\">", pattern_name(f.pattern));
     if f.fg != Color::Auto {
         let _ = write!(s, "<fgColor {}/>", color_attrs(&f.fg));
-    } else if f.pattern != PatternType::Gray125 {
+    } else if f.pattern != PatternType::Gray125 && f.pattern != PatternType::Solid {
+        // shortcut: a solid fill's absent fgColor and an explicit `indexed="64"` both read as Auto, so
+        // neither is written back (Excel paints an explicit one black); upgrade by making `Fill::fg` optional (#4582).
         s.push_str("<fgColor indexed=\"64\"/>");
     }
     if f.bg != Color::Auto {
@@ -695,11 +748,12 @@ impl NumFmts {
 }
 
 /// `styles.xml` for the workbook: one cell format per model style, in `StyleId` order (so a
-/// cell's `s` attribute is its style id), plus the given differential formats.
+/// cell's `s` attribute is its style id), plus the given differential formats. The list grows
+/// with the formats the workbook's named table styles apply (`dxfs` is theirs to append to).
 /// `extra_fmts` are number formats used outside cell styles (PivotTable value fields); `nf`
 /// holds the ids worksheets already assigned. The returned map gives the id of every custom
 /// format written.
-pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf: NumFmts) -> (String, HashMap<String, u32>) {
+pub fn write_styles(wb: &Workbook, dxfs: &mut Vec<Style>, extra_fmts: &[String], mut nf: NumFmts) -> (String, HashMap<String, u32>) {
     let mut fonts: Vec<Font> = vec![];
     let mut font_map = HashMap::new();
     let mut fills: Vec<Fill> = vec![Fill::default(), Fill { pattern: PatternType::Gray125, fg: Color::Auto, bg: Color::Auto }];
@@ -777,8 +831,17 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
         named += 1;
     }
 
+    // A named table style's element formats join the list before it is written, so the elements
+    // below can name them; a format the file's rules did not use is kept this way too.
+    for t in &wb.styles.table_styles {
+        for (_, d) in &t.elements {
+            if let Some(d) = d {
+                dxf_id(dxfs, d);
+            }
+        }
+    }
     let mut dx = String::new();
-    for d in dxfs {
+    for d in dxfs.iter() {
         dx.push_str(&dxf_xml("dxf", d, &mut nf));
     }
     for f in extra_fmts {
@@ -813,8 +876,35 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
     let _ = write!(s, "<cellXfs count=\"{count}\">{xfs}</cellXfs>");
     let _ = write!(s, "<cellStyles count=\"{named}\">{cell_styles}</cellStyles>");
     let _ = write!(s, "<dxfs count=\"{}\">{dx}</dxfs>", dxfs.len());
-    s.push_str("<tableStyles count=\"0\" defaultTableStyle=\"TableStyleMedium2\" defaultPivotStyle=\"PivotStyleLight16\"/></styleSheet>");
+    // Named custom table styles read from a file are written back; without them the element stays
+    // empty, as it always has. Each element's format joined the `dxfs` list above, and the element
+    // names its id in it.
+    let table_styles = wb.styles.table_styles.iter().map(|t| table_style_xml(t, dxfs)).collect::<Vec<_>>().join("");
+    if table_styles.is_empty() {
+        s.push_str("<tableStyles count=\"0\" defaultTableStyle=\"TableStyleMedium2\" defaultPivotStyle=\"PivotStyleLight16\"/>");
+    } else {
+        let _ = write!(
+            s,
+            "<tableStyles count=\"{}\" defaultTableStyle=\"TableStyleMedium2\" defaultPivotStyle=\"PivotStyleLight16\">{table_styles}</tableStyles>",
+            wb.styles.table_styles.len()
+        );
+    }
+    s.push_str("</styleSheet>");
     (s, nf.map)
+}
+
+/// One `<tableStyle>`: its name, the number of elements, and each element's type and `dxfId` in
+/// the given list (an element without a format writes no `dxfId`, as the schema allows).
+fn table_style_xml(t: &TableStyle, dxfs: &[Style]) -> String {
+    let mut s = format!("<tableStyle name=\"{}\" count=\"{}\">", esc_attr(&t.name), t.elements.len());
+    for (ty, d) in &t.elements {
+        match d.as_ref().and_then(|d| dxfs.iter().position(|x| x == d)) {
+            Some(i) => { let _ = write!(s, "<tableStyleElement type=\"{}\" dxfId=\"{i}\"/>", esc_attr(ty)); }
+            None => { let _ = write!(s, "<tableStyleElement type=\"{}\"/>", esc_attr(ty)); }
+        }
+    }
+    s.push_str("</tableStyle>");
+    s
 }
 
 /// A differential format element named `tag` (`dxf`, or `x14:dxf` inline in a worksheet rule).
@@ -875,6 +965,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn solid_fill_without_fg_color_is_written_without_one() {
+        for bg in ["<bgColor indexed=\"64\"/>", "<bgColor rgb=\"FF000000\"/>"] {
+            let xml = format!("<fill><patternFill patternType=\"solid\">{bg}</patternFill></fill>");
+            let fill = read_fill(&crate::xml::parse(xml.as_bytes()).unwrap(), &INDEXED, false);
+            assert_eq!(fill_xml(&fill, false), xml);
+        }
+    }
+
+    #[test]
     fn absent_or_invalid_reading_order_is_unspecified() {
         for attribute in ["", " readingOrder=\"3\"", " readingOrder=\"-1\"", " readingOrder=\"rtl\"", " readingOrder=\"4294967296\""] {
             let xml = format!("<alignment{attribute}/>");
@@ -897,7 +996,7 @@ mod tests {
             let mut wb = Workbook::new();
             wb.styles.intern(styles.xfs[1].clone());
             wb.cell_styles = styles.named.clone();
-            let (xml, _) = write_styles(&wb, &styles.dxfs, &[], NumFmts::default());
+            let (xml, _) = write_styles(&wb, &mut styles.dxfs.clone(), &[], NumFmts::default());
             let root = crate::xml::parse(xml.as_bytes()).unwrap();
             for section in ["dxfs", "cellXfs", "cellStyleXfs"] {
                 let orders: Vec<_> = root
@@ -914,5 +1013,37 @@ mod tests {
             assert_eq!(reopened.named, styles.named);
             assert_eq!(reopened.dxfs, styles.dxfs);
         }
+    }
+
+    #[test]
+    fn named_table_styles_roundtrip_with_their_differential_formats() {
+        let xml = r#"<styleSheet>
+            <dxfs><dxf><font><b/><color rgb="FF9C6500"/></font><fill><patternFill patternType="solid"><bgColor rgb="FFFFEB9C"/></patternFill></fill></dxf><dxf><font><i/></font></dxf></dxfs>
+            <tableStyles count="1" defaultTableStyle="TableStyleMedium2" defaultPivotStyle="PivotStyleLight16">
+                <tableStyle name="Mine" pivot="0" count="2">
+                    <tableStyleElement type="wholeTable" dxfId="0"/>
+                    <tableStyleElement type="headerRow" dxfId="1"/>
+                    <tableStyleElement type="totalRow"/>
+                </tableStyle>
+            </tableStyles></styleSheet>"#;
+        let styles = read_styles(&crate::xml::parse(xml.as_bytes()).unwrap(), &[], "Calibri");
+        assert_eq!(styles.table_styles.len(), 1);
+        assert_eq!(styles.table_styles[0].name, "Mine");
+        assert_eq!(styles.table_styles[0].elements.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["wholeTable", "headerRow", "totalRow"]);
+        assert!(styles.table_styles[0].elements[0].1.as_ref().is_some_and(|d| d.font.bold), "the element's format is read");
+        assert!(styles.table_styles[0].elements[2].1.is_none(), "an element without a dxfId reads as none");
+
+        let mut wb = Workbook::new();
+        wb.styles.table_styles = styles.table_styles.clone();
+        let mut dxfs = styles.dxfs.clone();
+        let (written, _) = write_styles(&wb, &mut dxfs, &[], NumFmts::default());
+        assert!(
+            written.contains(r#"<tableStyles count="1" defaultTableStyle="TableStyleMedium2" defaultPivotStyle="PivotStyleLight16"><tableStyle name="Mine" count="3"><tableStyleElement type="wholeTable" dxfId="0"/><tableStyleElement type="headerRow" dxfId="1"/><tableStyleElement type="totalRow"/></tableStyle></tableStyles>"#),
+            "{written}"
+        );
+        assert_eq!(dxfs.len(), styles.dxfs.len(), "the formats were already in the list");
+
+        let reopened = read_styles(&crate::xml::parse(written.as_bytes()).unwrap(), &[], "Calibri");
+        assert_eq!(reopened.table_styles, styles.table_styles);
     }
 }

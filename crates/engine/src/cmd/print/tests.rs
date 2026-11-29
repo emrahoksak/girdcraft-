@@ -769,6 +769,7 @@ fn charts_and_images_are_drawn() {
         data: png.into(),
         mime: "image/png".into(),
         alt: String::new(),
+        macro_: String::new(),
     });
     let charts = s.doc().unwrap().wb.active().unwrap().charts.len();
     let (pdf, _) = pdf_of(&mut s, json!({}));
@@ -841,6 +842,7 @@ fn picture_copies_across_pages_stay_within_the_image_budget() {
         data: std::sync::Arc::new(png.clone()),
         mime: "image/png".into(),
         alt: String::new(),
+        macro_: String::new(),
     });
     // `set_picture` gives C1 the cell value `draw_block` needs to reach the picture at all.
     sh.set_picture(CellRef::new(0, 2), std::sync::Arc::new(CellPicture { data: png, mime: "image/png".into(), alt: String::new() }));
@@ -1453,4 +1455,27 @@ fn imported_xlsx_b5_envelope_uses_iso_b5_print_dimensions() {
     let (pdf, pages) = pdf_of(&mut s, json!({}));
     assert_eq!(pages, 1);
     assert!(contains(&pdf, "/MediaBox [0 0 498.9 708.66]"));
+}
+
+/// #4502: on a sheet with rows hidden by default only the rows with an entry print. Values in
+/// rows 1-4, 9 (hidden itself) and 120 with a print area of A1:B120 make one page, not three.
+#[test]
+fn rows_hidden_by_default_do_not_print() {
+    let mut s = s();
+    for r in [1, 2, 3, 4, 9, 120] {
+        s.execute("range.setValues", json!({"range": format!("A{r}"), "values": [[r]]})).unwrap();
+    }
+    s.execute("pageLayout.pageSetup", json!({"printArea": "A1:B120"})).unwrap();
+    assert_eq!(pdf_of(&mut s, json!({})).1, 3);
+    {
+        let sh = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb).sheet_mut(0).unwrap();
+        sh.rows_hidden_by_default = true;
+        for r in [0, 1, 2, 3, 119] {
+            sh.rows.insert(r, gridcraft_model::LineInfo::default());
+        }
+        sh.rows.insert(8, gridcraft_model::LineInfo { hidden: true, ..Default::default() });
+    }
+    assert_eq!(pdf_of(&mut s, json!({})).1, 1);
+    let pv = s.execute("file.printPreview", json!({})).unwrap();
+    assert_eq!(pv["pages"], 1);
 }

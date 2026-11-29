@@ -64,6 +64,29 @@ pub fn serial_from_unix_ms(ms: f64) -> f64 {
     25569.0 + ms / 86_400_000.0
 }
 
+/// Current date-time as a serial (1900 system) in the machine's own time zone, so TODAY and NOW
+/// read the wall clock the user sees: in UTC+9 before 09:00 the date is the local day, not the
+/// previous UTC one (#3985). The browser clock on wasm32 gives its local fields; the native path
+/// uses chrono's Local clock. `None` when no clock is available.
+pub fn local_now_serial() -> Option<f64> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use chrono::{Datelike, Timelike};
+        let now = chrono::Local::now();
+        let day = serial_from_ymd(DateSystem::D1900, i64::from(now.year()), i64::from(now.month()), i64::from(now.day()))?;
+        let time = time_fraction(f64::from(now.hour()), f64::from(now.minute()), f64::from(now.second()) + f64::from(now.nanosecond()) / 1e9);
+        Some(day + time)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let now = js_sys::Date::new_0();
+        // JS `getMonth` counts from 0, and `getDate` is the local day of month.
+        let day = serial_from_ymd(DateSystem::D1900, i64::from(now.get_full_year()), i64::from(now.get_month() + 1), i64::from(now.get_date()))?;
+        let time = time_fraction(now.get_hours(), now.get_minutes(), now.get_seconds() + now.get_milliseconds() as f64 / 1e3);
+        Some(day + time)
+    }
+}
+
 /// Converts a 1900-system serial (as the clock supplies it) to the serial of the same instant in `sys`.
 pub fn serial_in_system(sys: DateSystem, serial_1900: f64) -> f64 {
     match sys {

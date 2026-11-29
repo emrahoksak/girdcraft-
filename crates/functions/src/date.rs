@@ -1,6 +1,6 @@
 //! Date and time functions.
 
-use gridcraft_core::date::{DateTime, datetime_from_serial, days_in_month, is_leap, serial_from_ymd, serial_in_system};
+use gridcraft_core::date::{DateTime, datetime_from_serial, days_in_month, days_in_month_in, is_leap, serial_from_ymd, serial_in_system};
 use gridcraft_core::parse::parse_input;
 use gridcraft_core::{CellError, DateSystem, Value};
 
@@ -272,16 +272,16 @@ fn days360(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     let d1 = dt(sys, day_arg(a, 0, sys)? as f64)?;
     let d2 = dt(sys, day_arg(a, 1, sys)? as f64)?;
     let european = opt_bool(a, 2, false)?;
-    num_val(days360_core(&d1, &d2, european) as f64)
+    num_val(days360_core(sys, &d1, &d2, european) as f64)
 }
 
-fn days360_core(d1: &DateTime, d2: &DateTime, european: bool) -> i64 {
+fn days360_core(sys: DateSystem, d1: &DateTime, d2: &DateTime, european: bool) -> i64 {
     let (mut a, mut b) = (d1.day as i64, d2.day as i64);
     if european {
         a = a.min(30);
         b = b.min(30);
     } else {
-        if a == 31 || last_of_feb(d1) {
+        if a == 31 || (d1.month == 2 && d1.day == days_in_month_in(sys, d1.year, d1.month)) {
             a = 30;
         }
         if b == 31 && a >= 30 {
@@ -483,7 +483,7 @@ pub(crate) fn yearfrac_core(sys: DateSystem, s: i64, e: i64, basis: i64) -> R<f6
         }
         2 => days / 360.0,
         3 => days / 365.0,
-        4 => days360_core(&d1, &d2, true) as f64 / 360.0,
+        4 => days360_core(sys, &d1, &d2, true) as f64 / 360.0,
         _ => return Err(CellError::Num),
     })
 }

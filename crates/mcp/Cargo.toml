@@ -13,3 +13,4 @@ craft-mcp-server = { workspace = true }
 gridcraft-engine = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
+sha2 = { workspace = true }

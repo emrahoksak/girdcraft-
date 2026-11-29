@@ -75,6 +75,44 @@ fn store_scenarios(wb: &mut Workbook, list: &[Scenario]) {
     });
 }
 
+/// Moves the changing cells of the scenarios on sheet `target` with a structural edit there, as
+/// formula references move (#3853): a scenario shown after rows above its inputs were inserted
+/// wrote to their old addresses. A changing cell the edit deletes goes with its value, and a
+/// scenario left with none goes too. A cut-paste to another sheet leaves them where they are.
+pub(crate) fn shift_scenarios(wb: &mut Workbook, target: &str, e: &gridcraft_formula::adjust::Edit) {
+    if matches!(e, gridcraft_formula::adjust::Edit::MoveToSheet { .. }) {
+        return;
+    }
+    let before = load_scenarios(wb);
+    if !before.iter().any(|sc| sc.sheet.eq_ignore_ascii_case(target)) {
+        return;
+    }
+    let mut list = before.clone();
+    list.retain_mut(|sc| {
+        if !sc.sheet.eq_ignore_ascii_case(target) {
+            return true;
+        }
+        let (mut cells, mut values) = (Vec::new(), Vec::new());
+        for (part, v) in sc.changing.split(',').map(str::trim).filter(|x| !x.is_empty()).zip(sc.values.iter()) {
+            // An address this can't read is kept as it was.
+            let moved = match CellRef::parse(part) {
+                Some(c) => crate::cmd::sheet::map_range(gridcraft_core::RangeRef::cell(c), e).map(|r| r.start.a1()),
+                None => Some(part.to_string()),
+            };
+            if let Some(a) = moved {
+                cells.push(a);
+                values.push(v.clone());
+            }
+        }
+        sc.changing = cells.join(",");
+        sc.values = values;
+        !cells.is_empty()
+    });
+    if list != before {
+        store_scenarios(wb, &list);
+    }
+}
+
 fn scenario_json(sc: &Scenario) -> Json {
     json!({"name": sc.name, "sheet": sc.sheet, "changing": sc.changing, "values": sc.values, "comment": sc.comment})
 }
@@ -100,6 +138,9 @@ pub(super) fn scenario_add(s: &mut Session, p: &Json) -> Result<Json> {
         return Err(bad(CMD, "no changing cells"));
     }
     let sh = d.wb.sheet(si).ok_or(EngineError::NoDocument)?;
+    // Excel's sheetProtection editScenarios flag: without it the sheet's scenarios can't be
+    // added, replaced or deleted (a show stays allowed — it changes no scenario).
+    crate::cmd::refuse_unless_allowed(s, si, "Editing scenarios", |pr| pr.scenarios)?;
     let values: Vec<Json> = match p.get("values").and_then(Json::as_array) {
         Some(a) => {
             if a.len() != cells.len() {
@@ -153,6 +194,13 @@ pub(super) fn scenario_show(s: &mut Session, p: &Json) -> Result<Json> {
     let sc = list.get(i).cloned().ok_or_else(|| bad(CMD, "no such scenario"))?;
     let si = d.wb.sheet_index(&sc.sheet).ok_or_else(|| bad(CMD, format!("the scenario's sheet `{}` no longer exists", sc.sheet)))?;
     let (_, cells) = cell_list(&d.wb, &sc.changing, CMD, MAX_SCENARIO_CELLS)?;
+    // A changing cell merged after capture (anchor or covered) is refused, as Excel does, so no
+    // value is hidden beneath a merge. Checked before any write: the workbook stays unchanged.
+    if let Some(sh) = d.wb.sheet(si)
+        && cells.iter().any(|c| sh.merge_at(*c).is_some())
+    {
+        return Err(EngineError::Other("Cannot show this scenario: a changing cell is in a merged range.".into()));
+    }
     edit(s, |cx| {
         for (c, v) in cells.iter().zip(sc.values.iter()) {
             // Stored numbers are values, not typed text: entering them through the parser would
@@ -161,6 +209,12 @@ pub(super) fn scenario_show(s: &mut Session, p: &Json) -> Result<Json> {
                 Some(n) => {
                     let style = cx.wb.sheet(si).map(|sh| sh.style_id(*c)).unwrap_or_default();
                     Some(Cell { value: Value::Number(n), formula: None, style, py: None })
+                }
+                None if let Some(text) =
+                    v.as_str().filter(|text| text.starts_with('=') || text.eq_ignore_ascii_case("TRUE") || text.eq_ignore_ascii_case("FALSE")) =>
+                {
+                    let style = cx.wb.sheet(si).map(|sh| sh.style_id(*c)).unwrap_or_default();
+                    Some(Cell { value: Value::from(text), formula: None, style, py: None })
                 }
                 None => crate::cmd::edit::input_to_cell(&crate::cmd::edit::json_to_input(v), si, *c, &mut cx.wb)?,
             };
@@ -181,6 +235,9 @@ pub(super) fn scenario_show(s: &mut Session, p: &Json) -> Result<Json> {
 pub(super) fn scenario_delete(s: &mut Session, p: &Json) -> Result<Json> {
     let d = s.doc()?;
     let (mut list, i) = find_scenario(&d.wb, p, "data.scenarioDelete")?;
+    if let Some(si) = d.wb.sheet_index(&list[i].sheet) {
+        crate::cmd::refuse_unless_allowed(s, si, "Editing scenarios", |pr| pr.scenarios)?;
+    }
     let removed = list.remove(i);
     edit(s, |cx| {
         store_scenarios(&mut cx.wb, &list);

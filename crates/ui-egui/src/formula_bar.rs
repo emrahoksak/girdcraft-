@@ -476,7 +476,7 @@ fn show_edit<'t>(
         .layouter(layouter)
         .lock_focus(true)
         .return_key(None)
-        .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true })
+        .event_filter(crate::grid::SHEET_KEY_FILTER)
         .show(ui)
 }
 
@@ -579,6 +579,7 @@ pub fn editor_widget(app: &mut SheetApp, ui: &mut egui::Ui, id: egui::Id, font: 
     if moved_here {
         // Clicking into the other editor moves editing there.
         ed.from_formula_bar = in_bar;
+        ui.memory_mut(|memory| memory.request_focus_with_filter(id, crate::grid::SHEET_KEY_FILTER));
         ed.enter_mode = false;
         ed.point_keys = false;
     }
@@ -652,7 +653,7 @@ fn sync_edit_caret(ui: &egui::Ui, id: egui::Id, ed: &mut crate::editor::EditStat
     use egui::text::{CCursor, CCursorRange};
 
     if std::mem::take(&mut ed.request_focus) {
-        ui.memory_mut(|memory| memory.request_focus(id));
+        ui.memory_mut(|memory| memory.request_focus_with_filter(id, crate::grid::SHEET_KEY_FILTER));
     }
     // Restore a dialog's selection or the proposed AutoSum range before processing input.
     if let Some(from) = ed.select_from.take() {
@@ -690,6 +691,7 @@ fn editor_shortcuts(
     if !has_focus || !mine || app.message.is_some() || app.dialog.is_some() {
         return outcome;
     }
+    ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
     // Ctrl+Alt+Shift+P turns the edit into Python code.
     outcome.to_python = ui.input_mut(take_python_shortcut);
     if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F2)) {

@@ -1,4 +1,4 @@
-use super::{Arc, Ctx, EngineError, Json, Result, Session, Sheet, Visibility, bad, bool_param, edit, json, ok, str_param, target_sheet};
+use super::{Arc, CellRef, Ctx, EngineError, Json, Result, Session, Sheet, Visibility, bad, bool_param, edit, json, ok, str_param, target_sheet};
 
 pub(super) fn insert_sheet(s: &mut Session, p: &Json) -> Result<Json> {
     if s.doc()?.wb.protected_structure {
@@ -123,19 +123,15 @@ pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
             // The copy is a sheet of its own, not the one it was copied from.
             sh.uid = gridcraft_model::SheetUid::fresh();
             let base = sh.name.clone();
-            // `Name (2)`: the name is shortened so the suffix fits in Excel's 31 characters.
+            let clean = gridcraft_model::workbook::sheet_name_from(&base);
+            // `Name (2)`: shorten the base so the suffix fits in Excel's UTF-16 limit.
             let name = (2..)
-                .map(|k| {
-                    let suffix = format!(" ({k})");
-                    let keep = 31usize.saturating_sub(suffix.chars().count());
-                    format!("{}{suffix}", base.chars().take(keep).collect::<String>().trim_end())
-                })
-                .find(|nm| cx.wb.sheet_index(nm).is_none())
+                .map(|k| gridcraft_model::workbook::sheet_name_with_suffix(&clean, &format!(" ({k})")))
+                .find(|nm| cx.wb.check_sheet_name(nm, None).is_ok())
                 .unwrap_or(base.clone());
             sh.name = name;
-            // A copied sheet's charts plot the copy's own data, as Excel's do (its formulas keep
-            // what they name).
-            // Text that names no other sheet is kept as written (a leading `=` included).
+            // A copied sheet's charts plot the copy's own data, as Excel's do. Text that names no
+            // other sheet is kept as written (a leading `=` included).
             let copy = sh.name.clone();
             let fix = |t: &mut String| {
                 let Ok(e) = gridcraft_formula::parse(t.trim_start_matches('=')) else { return };
@@ -156,7 +152,76 @@ pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
                     fix(t);
                 }
             }
-            sh.tables.clear(); // table names must be unique
+            // Cell formulas on the copy that name the sheet it was copied from refer to the copy,
+            // as in Excel (#3763): `=Source!A1*2` becomes `=Copied!A1*2`. References to other
+            // sheets and 3-D spans stay as they are.
+            let own: Vec<(CellRef, std::sync::Arc<gridcraft_model::Formula>)> =
+                sh.cells.iter().filter_map(|(c, x)| x.formula.clone().map(|f| (c, f))).collect();
+            for (c, f) in own {
+                if let Some(Some(ne)) = f.with_expr(|e| gridcraft_formula::adjust::retarget_self_refs(e, &base, &sh.name))
+                    && let Some(cell) = sh.cells.get_mut(c)
+                {
+                    cell.formula =
+                        Some(std::sync::Arc::new(gridcraft_model::Formula { array: f.array, dynamic: f.dynamic, ..gridcraft_model::Formula::from_expr(ne) }));
+                }
+            }
+            // The copy keeps its tables, as Excel does, under names of their own (#3736): each
+            // takes the first free `name`, `name2`, `name3`…, and the copy's structured references
+            // to the old name follow the rename, so they read the copy's data. Qualified
+            // references from other sheets keep reading the original, which keeps its name.
+            let mut taken: std::collections::HashSet<String> = cx
+                .wb
+                .sheets
+                .iter()
+                .flat_map(|s| s.tables.iter().map(|t| t.name.to_lowercase()))
+                .chain(cx.wb.names.iter().map(|n| n.name.to_lowercase()))
+                .collect();
+            let mut renames: Vec<(String, String)> = Vec::new();
+            for t in &sh.tables {
+                let base = t.name.clone();
+                let mut candidate = base.clone();
+                let mut n = 1;
+                while taken.contains(&candidate.to_lowercase()) {
+                    n += 1;
+                    candidate = format!("{base}{n}");
+                }
+                taken.insert(candidate.to_lowercase());
+                renames.push((base, candidate));
+            }
+            for (old, new) in &renames {
+                if let Some(t) = sh.tables.iter_mut().find(|t| &t.name == old) {
+                    t.name = new.clone();
+                }
+                let rename_struct = |e: gridcraft_formula::Expr| {
+                    e.map(&mut |x| match x {
+                        gridcraft_formula::Expr::Struct(mut st) if st.table.eq_ignore_ascii_case(old) => {
+                            st.table = new.clone();
+                            gridcraft_formula::Expr::Struct(st)
+                        }
+                        o => o,
+                    })
+                };
+                let own: Vec<(CellRef, std::sync::Arc<gridcraft_model::Formula>)> =
+                    sh.cells.iter().filter_map(|(c, x)| x.formula.clone().map(|f| (c, f))).collect();
+                for (c, f) in own {
+                    if let Some(Some(ne)) = f.with_expr(|e| {
+                        let ne = rename_struct(e.clone());
+                        (ne != *e).then_some(ne)
+                    }) && let Some(cell) = sh.cells.get_mut(c)
+                    {
+                        cell.formula =
+                            Some(std::sync::Arc::new(gridcraft_model::Formula { array: f.array, dynamic: f.dynamic, ..gridcraft_model::Formula::from_expr(ne) }));
+                    }
+                }
+                // A calculated column formula may read the table itself.
+                for col in sh.tables.iter_mut().flat_map(|t| &mut t.columns) {
+                    if let Some(text) = &mut col.formula
+                        && let Ok(e) = gridcraft_formula::parse(text)
+                    {
+                        *text = gridcraft_formula::print(&rename_struct(e));
+                    }
+                }
+            }
             sh.preserved = None; // kept file content (form controls, OLE objects…) stays with the original
             // Object ids are unique across the workbook (selection and the `{kind, id}` commands
             // rely on it), so the copied objects get fresh ones (free ones, even when a file used
@@ -198,10 +263,37 @@ pub(super) fn move_sheet(s: &mut Session, p: &Json) -> Result<Json> {
             cx.wb.sheets.insert(at, Arc::new(sh));
             cx.wb.set_active_sheet(at);
         } else {
+            let order: Vec<String> = cx.wb.sheets.iter().map(|s| s.name.clone()).collect();
+            let name = src.name.clone();
             let sh = cx.wb.sheets.remove(i);
             let at = to.min(n - 1);
             cx.wb.sheets.insert(at, sh);
             cx.wb.set_active_sheet(at);
+            // A 3-D span (`Jan:Mar`) whose end sheet moves past its other end shrinks to the sheet
+            // next to it that stays inside (#3741).
+            let ends = |e: gridcraft_formula::Expr| gridcraft_formula::adjust::move_sheet_ends(&e, &name, &order, at).unwrap_or(e);
+            for si in 0..cx.wb.sheets.len() {
+                let keys: Vec<(CellRef, Arc<gridcraft_model::Formula>)> =
+                    cx.wb.sheets.get(si).map(|s| s.cells.iter().filter_map(|(c, x)| x.formula.clone().map(|f| (c, f))).collect()).unwrap_or_default();
+                let Some(sh) = cx.wb.sheet_mut(si) else { continue };
+                for (c, f) in keys {
+                    let changed = f.with_expr(|e| gridcraft_formula::adjust::move_sheet_ends(e, &name, &order, at)).flatten();
+                    if let Some(ne) = changed
+                        && let Some(cell) = sh.cells.get_mut(c)
+                    {
+                        cell.formula = Some(Arc::new(gridcraft_model::Formula::from_expr(ne)));
+                    }
+                }
+            }
+            crate::cmd::edit::rewrite_python_refs(&mut cx.wb, &|_, e| ends(e))?;
+            cx.wb.rewrite_references(&|_, e| ends(e));
+            for n in cx.wb.names.iter_mut() {
+                if let Ok(e) = gridcraft_formula::parse_name(&n.formula)
+                    && let Some(ne) = gridcraft_formula::adjust::move_sheet_ends(&e, &name, &order, at)
+                {
+                    n.formula = gridcraft_formula::print(&ne);
+                }
+            }
             // Sheet-level names follow their sheet.
             for nm in cx.wb.names.iter_mut() {
                 if let Some(sc) = nm.scope.as_mut() {

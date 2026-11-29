@@ -794,4 +794,29 @@ mod tests {
         };
         assert_eq!(stops, vec![(CfValueKind::Formula("$B$1".into()), Color::Rgb(0xABCABC)), (CfValueKind::Max, Color::Rgb(0xDEFDEF))]);
     }
+
+    #[test]
+    fn renaming_a_table_updates_calculated_column_formulas() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1", "values": [["Sku", "Price"], [101, 5], [102, 7]]})).unwrap();
+        s.execute("range.setValues", json!({"range": "D1", "values": [["Item", "Cost"], [102, 0], [101, 0]]})).unwrap();
+        s.execute("insert.table", json!({"range": "A1:B3", "header": true, "name": "Prices"})).unwrap();
+        s.execute("insert.table", json!({"range": "D1:E3", "header": true, "name": "Orders"})).unwrap();
+        // Excel-authored files carry calculated column formulas; no command creates them.
+        let f = "INDEX(Prices[Price],MATCH(Orders[@Item],Prices[Sku],0))";
+        let wb = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb);
+        wb.sheet_mut(0).unwrap().tables[1].columns[1].formula = Some(f.into());
+        let stored = |s: &Session| s.doc().unwrap().wb.sheet(0).unwrap().tables[1].columns[1].formula.clone().unwrap();
+        s.execute("table.rename", json!({"table": "Prices", "name": "PriceList"})).unwrap();
+        assert_eq!(stored(&s), "INDEX(PriceList[Price],MATCH(Orders[@Item],PriceList[Sku],0))");
+        s.execute("table.rename", json!({"table": "Orders", "name": "Sales"})).unwrap();
+        assert_eq!(stored(&s), "INDEX(PriceList[Price],MATCH(Sales[@Item],PriceList[Sku],0))");
+        // LET/LAMBDA names keep their spelling, as in Excel; only the table reference follows.
+        let f = "LET(PriceList,2,Rates,3,PriceList+Rates)+ROWS(PriceList[])";
+        let wb = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb);
+        wb.sheet_mut(0).unwrap().tables[1].columns[1].formula = Some(f.into());
+        s.execute("table.rename", json!({"table": "PriceList", "name": "Rates"})).unwrap();
+        assert_eq!(stored(&s), "LET(PriceList,2,Rates,3,PriceList+Rates)+ROWS(Rates[])");
+    }
 }

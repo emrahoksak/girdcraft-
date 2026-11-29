@@ -44,19 +44,51 @@ fn new_workbook(s: &mut Session, p: &Json) -> Result<Json> {
 }
 
 fn open(s: &mut Session, p: &Json) -> Result<Json> {
-    let (name, bytes) = if let Some(b) = str_param(p, "base64") {
-        (str_param(p, "name").unwrap_or("Book.xlsx").to_string(), crate::io::base64_decode(b).ok_or_else(|| bad("file.open", "invalid base64"))?)
+    let (name, bytes, stamp) = if let Some(b) = str_param(p, "base64") {
+        (str_param(p, "name").unwrap_or("Book.xlsx").to_string(), crate::io::base64_decode(b).ok_or_else(|| bad("file.open", "invalid base64"))?, None)
     } else if let Some(path) = str_param(p, "path") {
-        // Already open? Switch to it.
+        // Already open? Switch to it. But first compare the file against the stamp it was loaded
+        // with (#4388): a file changed on disk while the workbook sat open must not be served
+        // stale, so an agent re-opening the path gets the new content, not the old read.
         if let Some(i) = s.documents().iter().position(|d| d.path.as_deref().is_some_and(|other| same_file(other, path))) {
-            s.set_active(i);
-            return Ok(json!({"index": i, "alreadyOpen": true}));
+            return reopen(s, p, i, path);
         }
-        (path.to_string(), crate::io::read_file(path)?)
+        let stamp = file_stamp(path);
+        (path.to_string(), crate::io::read_file(path)?, stamp)
     } else {
         s.ui_requests.push(crate::UiRequest::Dialog("open".into(), json!({})));
         return ok();
     };
+    let (mut doc, warnings) = read_doc(p, name, bytes)?;
+    doc.loaded_mtime = stamp;
+    // Replace an untouched blank Book1 like Excel does.
+    if s.documents().len() == 1
+        && s.active().is_some_and(|d| {
+            d.path.is_none() && d.wb.source_path.is_none() && !d.is_dirty() && d.undo.is_empty() && d.wb.sheets.iter().all(|sh| sh.cells.is_empty())
+        })
+    {
+        s.close_document(0);
+    }
+    let i = s.add_document(doc);
+    // The decrypted-workbook notice is for the info bar, not a message box.
+    let shown: Vec<&str> = warnings.iter().map(String::as_str).filter(|w| *w != crate::io::DECRYPTED_NOTICE).collect();
+    if !shown.is_empty() {
+        let mut message = shown.iter().take(5).copied().collect::<Vec<_>>().join("\n\n");
+        if shown.len() > 5 {
+            message.push_str(&format!("\n\n{} additional import warnings.", shown.len() - 5));
+        }
+        s.ui_requests.push(crate::UiRequest::Message(message));
+    }
+    let d = s.doc()?;
+    Ok(
+        json!({"index": i, "title": d.display_title(), "sheets": d.wb.sheets.iter().map(|s| s.name.clone()).collect::<Vec<_>>(), "warnings": warnings}),
+    )
+}
+
+/// A workbook document from bytes already read: everything a fresh open and a reload of a file
+/// that changed on disk (#4388) share. Returns the document and its import warnings; the caller
+/// adds it where it belongs and reports the warnings.
+fn read_doc(p: &Json, name: String, bytes: Vec<u8>) -> Result<(DocState, Vec<String>)> {
     let format = gridcraft_xlsx::sniff(&bytes);
     let encrypted = format == gridcraft_xlsx::Format::Encrypted;
     let (mut wb, warnings) = crate::io::open_bytes_with(&name, &bytes, str_param(p, "password"), bool_param(p, "csvAsText").unwrap_or(false))?;
@@ -97,36 +129,50 @@ fn open(s: &mut Session, p: &Json) -> Result<Json> {
     // workbook decrypted with its password, so Save never replaces the encrypted original with
     // an unprotected copy.
     let path = str_param(p, "path").filter(|_| !imported && !encrypted && !read_only).map(str::to_string);
-    // Replace an untouched blank Book1 like Excel does.
-    if s.documents().len() == 1
-        && s.active().is_some_and(|d| {
-            d.path.is_none() && d.wb.source_path.is_none() && !d.is_dirty() && d.undo.is_empty() && d.wb.sheets.iter().all(|sh| sh.cells.is_empty())
-        })
-    {
-        s.close_document(0);
-    }
     // Someone else may have made the file: its active content asks before it runs.
     let mut doc = DocState::new(wb, path, title, crate::Trust::FromFile);
     if read_only || (xlsx_only && (imported || encrypted)) {
         doc.read_only_source = str_param(p, "path").map(str::to_string);
     }
-    if crate::io::FileKind::from_path(&name).is_none() && format == gridcraft_xlsx::Format::Xlsx {
+    // A workbook package opened under any other name (.csv, .html, .pdf, no extension) keeps its
+    // package as its content kind (#4350): ordinary Save must not turn it into that extension's
+    // one-sheet text, and its own file is the workbook it is.
+    if crate::io::FileKind::from_path(&name) != Some(crate::io::FileKind::Xlsx) && format == gridcraft_xlsx::Format::Xlsx {
         doc.content_kind = Some(crate::io::FileKind::Xlsx);
     }
-    let i = s.add_document(doc);
-    // The decrypted-workbook notice is for the info bar, not a message box.
-    let shown: Vec<&str> = warnings.iter().map(String::as_str).filter(|w| *w != crate::io::DECRYPTED_NOTICE).collect();
-    if !shown.is_empty() {
-        let mut message = shown.iter().take(5).copied().collect::<Vec<_>>().join("\n\n");
-        if shown.len() > 5 {
-            message.push_str(&format!("\n\n{} additional import warnings.", shown.len() - 5));
+    Ok((doc, warnings))
+}
+
+/// The path is already open: switch to it. But not stale (#4388): when the file's stamp no longer
+/// matches the one it was loaded with, the workbook is read again through the ordinary open path
+/// and put in the same slot — the same `uid`, so its windows and the window list stay, and the
+/// same selection. If the re-read fails, the open copy is served anyway, with `reloaded: false`
+/// and a `warning` so the caller knows it is the pre-change content.
+fn reopen(s: &mut Session, p: &Json, i: usize, path: &str) -> Result<Json> {
+    let stamp = file_stamp(path);
+    let stale = s.documents()[i].loaded_mtime.is_some_and(|old| stamp.is_some_and(|new| old != new));
+    let mut reloaded = false;
+    let mut warning = None;
+    if stale {
+        match crate::io::read_file(path).and_then(|bytes| read_doc(p, path.to_string(), bytes)) {
+            Ok((mut doc, _warnings)) => {
+                doc.loaded_mtime = stamp;
+                let old = &s.docs[i];
+                doc.uid = old.uid;
+                doc.selection = old.selection.clone();
+                doc.sheet_selections = old.sheet_selections.clone();
+                s.docs[i] = doc;
+                reloaded = true;
+            }
+            Err(e) => warning = Some(format!("'{path}' changed on disk, but it could not be re-read: {e}")),
         }
-        s.ui_requests.push(crate::UiRequest::Message(message));
     }
-    let d = s.doc()?;
-    Ok(
-        json!({"index": i, "title": d.display_title(), "sheets": d.wb.sheets.iter().map(|s| s.name.clone()).collect::<Vec<_>>(), "warnings": warnings}),
-    )
+    s.set_active(i);
+    let mut reply = json!({"index": i, "alreadyOpen": true, "stale": stale, "reloaded": reloaded});
+    if let Some(w) = warning {
+        reply["warning"] = json!(w);
+    }
+    Ok(reply)
 }
 
 /// Whether two paths name one file, whatever their spelling (`./book.xlsx`, a symlink).
@@ -135,6 +181,14 @@ fn same_file(a: &str, b: &str) -> bool {
         (Ok(x), Ok(y)) => x == y,
         _ => a == b,
     }
+}
+
+/// The file's modified time and length, recorded when a workbook is read from it (#4388): a
+/// re-open of a path that is already open compares stamps instead of assuming the copy in memory
+/// is current. `None` when the file cannot be stamped, so it is never called stale on a hunch.
+fn file_stamp(path: &str) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
 }
 
 fn save(s: &mut Session, p: &Json) -> Result<Json> {
@@ -153,14 +207,26 @@ fn save(s: &mut Session, p: &Json) -> Result<Json> {
         return Err(bad("file.save", "That file is already open in another workbook. Choose another name."));
     }
     // A PDF is a print of the sheet (Page Setup applies), not a copy of the workbook: the
-    // document keeps its file and its unsaved changes.
-    if crate::io::path_has_extension(&path, "pdf") {
+    // document keeps its file and its unsaved changes. A workbook package opened under a
+    // misleading .pdf name is not a print: ordinary Save writes the workbook (#4350).
+    let own_package = s
+        .doc()
+        .ok()
+        .map(|d| d.path.as_deref() == Some(path.as_str()) && d.content_kind == Some(crate::io::FileKind::Xlsx))
+        .unwrap_or(false);
+    if crate::io::path_has_extension(&path, "pdf") && !own_package {
         return super::print::export_pdf(s, &json!({"path": path}));
     }
     let d = s.doc_mut()?;
-    // The document's own file keeps the format its content had when opened; any other path
-    // goes by its extension. Relative paths to linked workbooks are rewritten for the new folder.
-    let kind = crate::io::FileKind::from_path(&path).or(d.content_kind.filter(|_| d.path.as_deref() == Some(path.as_str())));
+    // The document's own file keeps the format its content had when opened: an extension that
+    // lied at open time does not turn its workbook into a one-sheet text on Save (#4350). Any
+    // other path goes by its extension (an explicit Save As still converts), falling back to the
+    // content kind. Relative paths to linked workbooks are rewritten for the new folder.
+    let kind = if d.path.as_deref() == Some(path.as_str()) {
+        d.content_kind.or(crate::io::FileKind::from_path(&path))
+    } else {
+        crate::io::FileKind::from_path(&path).or(d.content_kind)
+    };
     let rebased = crate::io::source_dir(&path).and_then(|f| gridcraft_xlsx::rebase_links(&d.wb, &f));
     let wb = rebased.as_ref().unwrap_or(&d.wb);
     let bytes = match kind {
@@ -186,6 +252,9 @@ fn save(s: &mut Session, p: &Json) -> Result<Json> {
         }
         d.saved = d.wb.clone();
         d.path = Some(path.clone());
+        // The file now matches the workbook: a later `file.open` of this path must not read the
+        // save as a change on disk and reload it (#4388).
+        d.loaded_mtime = file_stamp(&path);
     }
     if distinct_notice {
         s.ui_requests.push(crate::UiRequest::Message(DISTINCT_COUNT_NOTICE.into()));

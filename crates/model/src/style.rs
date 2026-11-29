@@ -460,6 +460,20 @@ pub struct StyleTable {
     styles: Vec<Style>,
     #[serde(skip)]
     index: HashMap<Style, StyleId>,
+    /// Named custom table styles (`<tableStyles>` in `xl/styles.xml`), in file order, kept so a
+    /// save doesn't drop what a file defined. Not interned: a style's identity is its name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_styles: Vec<TableStyle>,
+}
+
+/// One named custom table style (`<tableStyle name="…">` in `xl/styles.xml`). Its elements are
+/// kept as styles, not as `dxfId`s: a save assigns the ids afresh as rules intern their formats.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TableStyle {
+    pub name: String,
+    /// Elements in file order: the type (`wholeTable`, `headerRow`…) and the differential format
+    /// it applies; `None` for an element without a `dxfId` (or one naming no format read).
+    pub elements: Vec<(String, Option<Style>)>,
 }
 
 impl Default for StyleTable {
@@ -467,7 +481,7 @@ impl Default for StyleTable {
         let d = Style::default();
         let mut index = HashMap::new();
         index.insert(d.clone(), StyleId::DEFAULT);
-        StyleTable { styles: vec![d], index }
+        StyleTable { styles: vec![d], index, table_styles: Vec::new() }
     }
 }
 
@@ -476,7 +490,7 @@ impl StyleTable {
     pub fn with_default(normal: Style) -> Self {
         let mut index = HashMap::new();
         index.insert(normal.clone(), StyleId::DEFAULT);
-        StyleTable { styles: vec![normal], index }
+        StyleTable { styles: vec![normal], index, table_styles: Vec::new() }
     }
     pub fn get(&self, id: StyleId) -> &Style {
         self.styles.get(id.0 as usize).or_else(|| self.styles.first()).unwrap_or(&DEFAULT_STYLE)

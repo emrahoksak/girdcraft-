@@ -1,6 +1,7 @@
 //! The crate's integration tests, one module per file, built as one test binary.
 
 mod autofit_filter_buttons;
+mod big_clipboard_copy;
 mod cascading_filter_values;
 mod cf_formula_validate;
 mod chart_area_stacked100;
@@ -26,18 +27,24 @@ mod offset_overflow;
 mod percent_entry;
 mod pivot_unknown_func;
 mod pivotchart_link;
+mod protected_legacy_array;
 mod range_fill_formats;
 mod recently_used;
+mod relative_name_structural_edit;
 mod row_autofit;
+mod sheet_copy_self_reference;
 mod sheet_copy_spill;
 mod sheet_name_quoting;
 mod sparse_clear_invalidation;
+mod spill_destinations;
 mod stored_list_shape;
 mod structural_edit_rewrite;
 mod subtotal_filter_roundtrip;
 mod table_resize_overlap;
+mod table_convert_to_range;
 mod table_style_looks;
 mod table_total_row_last_row;
+mod three_d_sheet_move;
 mod trace_error;
 mod workbook_author;
 mod wrap_row_height;

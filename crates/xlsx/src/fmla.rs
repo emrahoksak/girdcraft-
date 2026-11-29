@@ -174,7 +174,7 @@ fn strip_param_prefixes(e: Expr) -> Expr {
 const DUMMY_FUNCTION: &str = "__xludf.DUMMYFUNCTION";
 
 /// Whether `text` may hold Google Sheets' export wrapper: a cheap test before parsing.
-fn mentions_dummy_function(text: &str) -> bool {
+pub(crate) fn mentions_dummy_function(text: &str) -> bool {
     const NEEDLE: &[u8] = b"DUMMYFUNCTION";
     text.as_bytes().windows(NEEDLE.len()).any(|w| w.eq_ignore_ascii_case(NEEDLE))
 }

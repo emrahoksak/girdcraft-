@@ -4,6 +4,7 @@
 use std::io::{Cursor, Read};
 use std::sync::Arc;
 
+use gridcraft_core::date::days_in_month;
 use gridcraft_core::{CellError, CellRef, RangeRef, Value};
 use gridcraft_model::{Cell, NumFmt, Sheet, StyleId, Workbook};
 
@@ -69,28 +70,21 @@ pub fn read_ods(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
 
         for (coord, src_cell) in src_sheet.cells {
             // A typed value that cannot be read (an unparsable number or date, an error cache,
-            // a formula without a result) keeps what the cell showed, else its raw value.
-            let Some(value) = src_cell.value().map(map_value) else {
+            // a formula without a result) keeps a pre-1900 date's complete raw value, else what
+            // the cell showed, else its raw value.
+            let Some(value) = src_cell.value().map(map_value).or_else(|| ods_date_serial(&src_cell).map(|(n, _)| Value::Number(n))) else {
                 if !warned_unavailable {
                     warned_unavailable = true;
                     report.warn("Some ODS values or formula caches were unsupported or missing; their displayed text (or raw value) was kept as text. A formula without either is marked [Unavailable ODS formula result].");
                 }
-                let text = if !src_cell.text.is_empty() {
-                    src_cell.text.as_str()
-                } else if let Some(raw) = src_cell.raw.as_deref() {
-                    raw
-                } else if src_cell.formula.is_some() {
-                    "[Unavailable ODS formula result]"
-                } else {
-                    "[Unsupported ODS value]"
-                };
+                let text = fallback_text(&src_cell);
                 sheet.set_cell(CellRef::new(coord.row, coord.col), Cell::styled(Value::Text(Arc::from(text)), StyleId::DEFAULT));
                 continue;
             };
 
             let format = match src_cell.value_type {
                 Some(craft_ods::ValueType::Date) => {
-                    let with_time = src_cell.raw.as_deref().and_then(craft_ods::date_serial).is_some_and(|(_, time)| time);
+                    let with_time = ods_date_serial(&src_cell).is_some_and(|(_, time)| time);
                     Some(if with_time { "yyyy-mm-dd hh:mm:ss.000" } else { "yyyy-mm-dd" })
                 }
                 Some(craft_ods::ValueType::Time) => Some("[h]:mm:ss.000"),
@@ -122,6 +116,123 @@ fn map_error(e: craft_ods::Error) -> IoError {
         craft_ods::Error::Invalid(msg) => IoError::Format(msg),
         other => IoError::Format(other.to_string()),
     }
+}
+
+/// The complete `office:date-value` of a Date cell before 1900, whose serial
+/// `date_serial` cannot represent, else `None`. The whole unzoned value must parse:
+/// a zoned or invalid date keeps the old display-text fallback.
+fn pre_1900_date_raw(cell: &craft_ods::Cell) -> Option<&str> {
+    if cell.value_type != Some(craft_ods::ValueType::Date) {
+        return None;
+    }
+    let raw = cell.raw.as_deref().filter(|s| !s.is_empty())?;
+    let (date, time) = raw.split_once('T').map_or((raw, None), |(d, t)| (d, Some(t)));
+    let bytes = date.as_bytes();
+    if bytes.len() != 10 || bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+        return None;
+    }
+    let year: i32 = date.get(..4)?.parse().ok()?;
+    let month: u32 = date.get(5..7)?.parse().ok()?;
+    let day: u32 = date.get(8..10)?.parse().ok()?;
+    if year >= 1900 || !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    if let Some(time) = time {
+        let (hms, fraction) = time.split_once('.').map_or((time, None), |(h, f)| (h, Some(f)));
+        if hms.len() != 8 || hms.as_bytes().get(2) != Some(&b':') || hms.as_bytes().get(5) != Some(&b':') {
+            return None;
+        }
+        let hour: u32 = hms.get(..2)?.parse().ok()?;
+        let minute: u32 = hms.get(3..5)?.parse().ok()?;
+        let second: u32 = hms.get(6..8)?.parse().ok()?;
+        if hour >= 24 || minute >= 60 || second >= 60 {
+            return None;
+        }
+        if let Some(fraction) = fraction
+            && (fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
+    }
+    Some(raw)
+}
+
+/// What an unsupported cell keeps: a pre-1900 date's complete value, else what it
+/// showed, else its raw value, else a marker.
+fn fallback_text(cell: &craft_ods::Cell) -> &str {
+    if let Some(raw) = pre_1900_date_raw(cell) {
+        return raw;
+    }
+    if !cell.text.is_empty() {
+        return cell.text.as_str();
+    }
+    if let Some(raw) = cell.raw.as_deref() {
+        return raw;
+    }
+    if cell.formula.is_some() {
+        return "[Unavailable ODS formula result]";
+    }
+    "[Unsupported ODS value]"
+}
+
+/// The cell's date as the 1900-system serial, with whether the value names a time of day. Tries
+/// `craft-ods` first; where it rejects a date-time with a `Z` or a numeric UTC offset, parses the
+/// `office:date-value` itself and keeps the wall-clock time it shows, so a UTC cell from another
+/// zone comes in as a number, not as its display text.
+fn ods_date_serial(cell: &craft_ods::Cell) -> Option<(f64, bool)> {
+    if let Some(hit) = cell.raw.as_deref().and_then(craft_ods::date_serial) {
+        return Some(hit);
+    }
+    let raw = cell.raw.as_deref()?;
+    let (day, rest) = raw.split_once(['T', 't', ' ']).map_or((raw, ""), |(d, r)| (d, r));
+    let mut day = day.split('-');
+    let y: i64 = day.next()?.parse().ok()?;
+    let mo: i64 = day.next()?.parse().ok()?;
+    let d: i64 = day.next()?.parse().ok()?;
+    if day.next().is_some() {
+        return None;
+    }
+    let (h, mi, s) = iso_time(rest)?;
+    let serial = gridcraft_core::date::serial_from_ymd(gridcraft_core::DateSystem::D1900, y, mo, d)?
+        + gridcraft_core::date::time_fraction(h, mi, s);
+    Some((serial, true))
+}
+
+/// `hh:mm[:ss[.fraction]]` followed by an optional `Z` or numeric offset, as an
+/// `office:date-value`'s time of day. The offset only marks the zone: the wall-clock time shown is
+/// what a spreadsheet cell keeps.
+fn iso_time(rest: &str) -> Option<(f64, f64, f64)> {
+    if rest.is_empty() {
+        return None;
+    }
+    let time = rest.split(['Z', 'z']).next()?;
+    let time = match time.split_once(['+', '-']) {
+        Some((t, off)) => {
+            let mut off = off.split(':');
+            let oh: &str = off.next()?;
+            if oh.parse::<u32>().is_err() {
+                return None;
+            }
+            if let Some(om) = off.next()
+                && om.parse::<u32>().is_err()
+            {
+                return None;
+            }
+            t
+        }
+        None => time,
+    };
+    let mut parts = time.split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let mi: f64 = parts.next()?.parse().ok()?;
+    let mut s: f64 = 0.0;
+    if let Some(sec) = parts.next() {
+        s = sec.parse().ok()?;
+    }
+    if parts.next().is_some() || !(0.0..24.0).contains(&h) || !(0.0..60.0).contains(&mi) || !(0.0..61.0).contains(&s) {
+        return None;
+    }
+    Some((h, mi, s))
 }
 
 fn map_value(v: craft_ods::Value) -> Value {

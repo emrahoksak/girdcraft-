@@ -125,7 +125,7 @@ fn fit_imported_rows(wb: &mut Workbook) {
             if after.is_none_or(|a| before > a + 0.5)
                 && let Some(sh) = wb.sheet_mut(si)
             {
-                sh.rows.entry(row).or_default().size = Some(before);
+                sh.row_entry(row).size = Some(before);
             }
         }
         left = sweep.left();
@@ -281,7 +281,25 @@ fn sane_python_output(v: &gridcraft_core::Value) -> bool {
 }
 
 /// Parses bytes that aren't encrypted, as they are.
-fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, Vec<String>)> {
+/// What marks the bytes as Excel 2003 SpreadsheetML: its `mso-application` processing instruction
+/// or its Workbook root namespace. `None` when neither is in the first kilobyte, so ordinary XML
+/// is not named as Excel's.
+fn spreadsheetml_marker(bytes: &[u8]) -> Option<&'static str> {
+    let head = &bytes[..bytes.len().min(4096)];
+    let text = std::str::from_utf8(head).ok()?;
+    if text.contains("mso-application") && text.contains("Excel.Sheet") {
+        return Some("mso-application progid=\"Excel.Sheet\"");
+    }
+    if text.contains("urn:schemas-microsoft-com:office:spreadsheet") {
+        return Some("SpreadsheetML Workbook namespace");
+    }
+    None
+}
+
+fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, Vec<String>)> {    // PDF starts with printable text, so CSV detection alone cannot identify it.
+    if bytes.starts_with(b"%PDF-") {
+        return Err(EngineError::Other(format!("We can't open '{name}': it is a PDF document.")));
+    }
     let kind = FileKind::from_path(name);
     let sniffed = gridcraft_xlsx::sniff(bytes);
     if sniffed == gridcraft_xlsx::Format::Xls {
@@ -292,6 +310,13 @@ fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, 
     if sniffed == gridcraft_xlsx::Format::LegacyBinary {
         return Err(EngineError::Other(format!(
             "'{name}' is a legacy binary file but not an Excel workbook (no workbook stream). GridCraft can't open it."
+        )));
+    }
+    // Excel 2003's SpreadsheetML is an XML dialect often saved with a .xls name: read as text it
+    // becomes one cell per line, and nothing here can convert it, so name the format instead.
+    if bytes.starts_with(b"<?xml") && let Some(why) = spreadsheetml_marker(bytes) {
+        return Err(EngineError::Other(format!(
+            "'{name}' is Excel 2003 XML (SpreadsheetML; {why}), not a workbook format GridCraft can open. Save it as .xlsx in Excel first."
         )));
     }
     // Content wins over the extension: an ODS or XLSB package is imported as what it is,
@@ -425,13 +450,19 @@ fn read_html_table(name: &str, kind: Option<FileKind>, bytes: &[u8], csv_as_text
         let fields: Vec<String> = row
             .iter()
             .map(|cell| {
-                // The number the page recorded (`x:num`) only when values are read; as text, the
-                // cell keeps the text it shows.
-                let field = match cell.num.filter(|_| !csv_as_text) {
+                // The number the page recorded (`x:num`) only when values are read, and never for a
+                // cell the page marked text (`mso-number-format:'@'` or `x:str`, #4326): such a cell
+                // keeps the text it shows however it reads ("00123", "1/2", "TRUE").
+                let field = match cell.num.filter(|_| !csv_as_text && !cell.is_text) {
                     Some(n) => gridcraft_core::number_to_text(n),
                     // Whitespace is already collapsed; non-breaking spaces stay, as in Excel.
                     None => cell.text.clone(),
                 };
+                // The reader parses every field like typed input and drops the quoting, so a marked
+                // cell goes with a leading apostrophe — typed input for text, consumed by the
+                // reader, so the cell never shows it.
+                let field =
+                    if cell.is_text && !csv_as_text && !field.is_empty() && !field.starts_with('\'') { format!("'{field}") } else { field };
                 if field.contains(['\t', '\n', '\r', '"']) { format!("\"{}\"", field.replace('"', "\"\"")) } else { field }
             })
             .collect();
@@ -489,17 +520,10 @@ fn rename_first_sheet(wb: &mut Workbook, path: &str) {
     set_first_sheet_name(wb, stem);
 }
 
-/// Names the first sheet `name`, without the characters a sheet name can't hold and cut to 31
-/// characters; an empty or reserved result keeps the default name.
+/// Names the first sheet after the source, within the XLSX sheet-name limits.
 fn set_first_sheet_name(wb: &mut Workbook, stem: &str) {
-    let clean: String = stem.chars().filter(|c| !matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']')).take(31).collect();
-    let clean = clean.trim_matches('\'').to_string();
-    // "History" is reserved (see `Workbook::check_sheet_name`): keep the default name instead.
-    if !clean.is_empty()
-        && !clean.eq_ignore_ascii_case("History")
-        && let Some(sh) = wb.sheet_mut(0)
-    {
-        sh.name = clean;
+    if let Some(sh) = wb.sheet_mut(0) {
+        sh.name = gridcraft_model::workbook::sheet_name_from(stem);
     }
 }
 
@@ -518,8 +542,8 @@ pub fn save_bytes(wb: &Workbook, path: &str) -> Result<Vec<u8>> {
 pub fn save_bytes_as(wb: &Workbook, path: &str, kind: FileKind) -> Result<Vec<u8>> {
     let sheet = wb.active_sheet();
     match kind {
-        // The extension picks the package kind; only the macro-enabled kinds (.xlsm, .xltm) carry
-        // the VBA project, so any other name saves without it, as Excel does.
+        // The extension picks the package kind; a workbook that carries a VBA project keeps it
+        // under any name (#4351), the macro-enabled kinds write it as themselves.
         // Macros, and button actions xlsx has no place for, travel in hidden names.
         FileKind::Xlsx => {
             let named = crate::macros::with_names(wb)?;
@@ -527,8 +551,15 @@ pub fn save_bytes_as(wb: &Workbook, path: &str, kind: FileKind) -> Result<Vec<u8
                 Some(w) => Some(w),
                 None => named,
             };
+            // A workbook that carries a VBA project stays macro-enabled whatever the name (#4351):
+            // writing it as a plain workbook silently removes the VBA part, and Excel for the web
+            // then reads macro content the file no longer holds.
+            let mut sub = gridcraft_xlsx::XlsxKind::from_path(path);
+            if wb.vba_project.is_some() && !sub.is_macro_enabled() {
+                sub = gridcraft_xlsx::XlsxKind::MacroWorkbook;
+            }
             let book = std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or_default();
-            gridcraft_xlsx::write_xlsx_named_with(named.as_ref().unwrap_or(wb), gridcraft_xlsx::XlsxKind::from_path(path), book, XLSX_FUNCTIONS)
+            gridcraft_xlsx::write_xlsx_named_with(named.as_ref().unwrap_or(wb), sub, book, XLSX_FUNCTIONS)
                 .map_err(|e| EngineError::Other(e.to_string()))
         }
         FileKind::Xls => {
@@ -593,10 +624,9 @@ pub fn csv_values_bytes(wb: &Workbook) -> Result<Vec<u8>> {
     gridcraft_xlsx::write_csv(sh, wb.csv_delimiter.unwrap_or(b','), |c| match sh.value(c) {
         gridcraft_core::Value::Number(n) if n.is_finite() => {
             let shape = crate::display::parsed(wb.styles.get(sh.style_id(c)).num_fmt.as_str()).date_shape(n);
-            match shape.zip(gridcraft_core::date::datetime_from_serial(wb.date_system, n)) {
-                Some(((date, time), d)) => iso(&d, date, time),
-                None => n.to_string(),
-            }
+            shape.zip(gridcraft_core::date::datetime_from_serial(wb.date_system, n))
+                .and_then(|((date, time), d)| iso(&d, date, time))
+                .unwrap_or_else(|| n.to_string())
         }
         gridcraft_core::Value::Text(t) => t.to_string(),
         v => crate::display::value_text_as(wb, &v, "General"),
@@ -604,18 +634,21 @@ pub fn csv_values_bytes(wb: &Workbook) -> Result<Vec<u8>> {
     .map_err(|e| EngineError::Other(e.to_string()))
 }
 
-/// `date` and `time` say which parts the cell's format shows; a format with neither is not a date.
-fn iso(d: &gridcraft_core::date::DateTime, date: bool, time: bool) -> String {
+/// A serial representing an Excel-only calendar day is kept as a number in raw CSV.
+fn iso(d: &gridcraft_core::date::DateTime, date: bool, time: bool) -> Option<String> {
+    if (date || !time) && !(1..=gridcraft_core::date::days_in_month(d.year, d.month)).contains(&d.day) {
+        return None;
+    }
     let day = format!("{:04}-{:02}-{:02}", d.year, d.month, d.day);
     let mut clock = format!("{:02}:{:02}:{:02}", d.hour, d.minute, d.second);
     if d.milli != 0 {
         clock.push_str(&format!(".{:03}", d.milli));
     }
-    match (date, time) {
+    Some(match (date, time) {
         (true, true) => format!("{day}T{clock}"),
         (false, true) => clock,
         _ => day,
-    }
+    })
 }
 
 pub(crate) fn esc(s: &str) -> String {
@@ -742,7 +775,6 @@ fn merge_index(sh: &Sheet, rect: RangeRef) -> Option<std::collections::HashMap<C
 /// An HTML fragment for the same range as `plain_text`, previously produced by
 /// `display::range_text`. Large copies keep plain text only; never return a partial table.
 pub(crate) fn range_html(wb: &Workbook, sheet: usize, r: RangeRef, plain_text: &str) -> Option<String> {
-    let r = crate::display::clipboard_range(r);
     if r.count() > CLIPBOARD_HTML_MAX_CELLS || plain_text.len() > CLIPBOARD_HTML_MAX_BYTES {
         return None;
     }
@@ -939,7 +971,7 @@ pub fn to_html(wb: &Workbook, sheet: usize) -> Result<String> {
     if fixed {
         // Sheet units are CSS pixels; the table starts at the used range, not at A1.
         // Indexed positions: each anchor would otherwise sum every custom row and column before it.
-        let ri = LineIndex::new(&sh.rows, sh.default_row_height, gridcraft_core::MAX_ROWS);
+        let ri = sh.row_index();
         let ci = LineIndex::new(&sh.cols, sh.default_col_width, gridcraft_core::MAX_COLS);
         let (left, top) = used.map_or((0.0, 0.0), |r| (ci.start(r.start.col), ri.start(r.start.row)));
         let place = |a: &gridcraft_model::Anchor| {
@@ -1079,8 +1111,17 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o644);
     }
-    // On create failure we do not own the path: another save may have created it.
-    let mut f = opts.open(&tmp).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    // On create failure we do not own the path: another save may have created it. A `.sctmp` left
+    // behind by a crash would otherwise block every later save with "File exists"; remove it once
+    // and retry, so the next exclusive create is ours.
+    let mut f = match opts.open(&tmp) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(&tmp).map_err(|e| EngineError::Other(format!("{tmp}: {e}")))?;
+            opts.open(&tmp).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
+        }
+        Err(e) => return Err(EngineError::Other(format!("{path}: {e}"))),
+    };
     // The replacement belongs to the saving user's primary group: restore the old file's group and
     // then its mode. When the group can't be restored its access is dropped rather than handed to a
     // different group; failing to read that back is a failed save.

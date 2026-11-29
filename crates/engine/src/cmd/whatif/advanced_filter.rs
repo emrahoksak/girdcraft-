@@ -1,4 +1,5 @@
 use super::{Cell, CellRef, EngineError, HashSet, Json, RangeRef, Result, Session, Value, bad, bool_param, edit, json, parse_range, str_param};
+use crate::cmd::{SpillReplacement, check_spill_targets};
 
 // ---------------------------------------------------------------- advanced filter
 
@@ -86,6 +87,61 @@ pub(crate) fn criterion_matches(v: &Value, text: &str, crit: &Value) -> bool {
 /// Most (list row, criteria row) pairs one Advanced Filter tests.
 const MAX_FILTER_TESTS: u64 = 50_000_000;
 
+/// The sheet scoped built-in name (ECMA-376 `_xlnm.Extract`) that records where a sheet's last
+/// copied extract went, so the next copy to the same place can clear rows the shorter result no
+/// longer fills (#4178).
+const EXTRACT_NAME: &str = "_xlnm.Extract";
+
+/// `$F$1:$G$4`.
+fn absolute_a1(r: RangeRef) -> String {
+    let cell = |c: CellRef| format!("${}${}", gridcraft_core::col_to_letters(c.col), c.row + 1);
+    format!("{}:{}", cell(r.start), cell(r.end))
+}
+
+/// The range each recorded extract covers, by sheet, read before a structural edit so
+/// [`forget_moved_extracts`] can tell which ones the edit moved.
+pub(crate) fn extract_ranges(wb: &gridcraft_model::Workbook) -> Vec<(Option<usize>, Option<RangeRef>)> {
+    wb.names
+        .iter()
+        .filter(|n| n.name.eq_ignore_ascii_case(EXTRACT_NAME))
+        .map(|n| (n.scope, RangeRef::parse(gridcraft_core::split_sheet(&n.formula).1)))
+        .collect()
+}
+
+/// Drops each recorded extract whose range an insert, delete or move changed. Rows inserted inside
+/// it, or moved into it, were not written by that extract, so a later copy must not clear them; with
+/// the record gone it clears nothing extra. A sheet rename keeps the range, so the record stays.
+pub(crate) fn forget_moved_extracts(wb: &mut gridcraft_model::Workbook, before: &[(Option<usize>, Option<RangeRef>)]) {
+    if before.is_empty() {
+        return;
+    }
+    wb.names.retain(|n| {
+        !n.name.eq_ignore_ascii_case(EXTRACT_NAME) || before.contains(&(n.scope, RangeRef::parse(gridcraft_core::split_sheet(&n.formula).1)))
+    });
+}
+
+/// The previous extract on sheet `dsi` to clear before writing a new one at `dest`: only one that
+/// starts at `dest` and stays off the list and the criteria. Its size is not compared with the
+/// current list, since the list may have been made shorter or narrower since that extract was written.
+fn previous_extract(
+    wb: &gridcraft_model::Workbook,
+    dsi: usize,
+    dest: CellRef,
+    list: (usize, RangeRef),
+    criteria: Option<(usize, RangeRef)>,
+) -> Option<RangeRef> {
+    let name = wb.names.iter().find(|n| n.scope == Some(dsi) && n.name.eq_ignore_ascii_case(EXTRACT_NAME))?;
+    let (sheet, body) = gridcraft_core::split_sheet(&name.formula);
+    if let Some(sheet) = sheet
+        && !sheet.eq_ignore_ascii_case(&wb.sheet(dsi)?.name)
+    {
+        return None;
+    }
+    let old = RangeRef::parse(body)?;
+    let clashes = |(si, r): (usize, RangeRef)| si == dsi && old.intersects(&r);
+    (old.start == dest && !clashes(list) && !criteria.is_some_and(clashes)).then_some(old)
+}
+
 pub(super) fn advanced_filter(s: &mut Session, p: &Json) -> Result<Json> {
     const CMD: &str = "data.advancedFilter";
     let d = s.doc()?;
@@ -106,9 +162,33 @@ pub(super) fn advanced_filter(s: &mut Session, p: &Json) -> Result<Json> {
         return Err(bad(CMD, "the criteria range is too large"));
     }
     let wb = &d.wb;
+    let copy_to = str_param(p, "copyTo").map(|t| parse_range(wb, t, CMD)).transpose()?;
     let sh = wb.sheet(si).ok_or(EngineError::NoDocument)?;
-    let headers: Vec<String> =
-        (list.start.col..=list.end.col).map(|c| crate::display::cell_text(wb, sh, CellRef::new(list.start.row, c)).trim().to_lowercase()).collect();
+    // The value's General text, not the cell's display text: a format never changes the match, and
+    // General's 11-character width never rounds two numeric headers into one key. Surrounding
+    // spaces are part of a header, as Excel compares header text exactly apart from case, so
+    // `Amount` and `Amount ` stay different columns.
+    let header_key = |sheet: &gridcraft_model::Sheet, c: CellRef| crate::display::value_text_full_as(wb, &sheet.value(c), "General").to_lowercase();
+    let headers: Vec<String> = (list.start.col..=list.end.col).map(|c| header_key(sh, CellRef::new(list.start.row, c))).collect();
+    let output_cols = if let Some((dsi, header_range)) = copy_to {
+        let dsh = wb.sheet(dsi).ok_or(EngineError::NoDocument)?;
+        let requested: Vec<String> = (0..header_range.width().min(list.width()))
+            .map(|offset| header_key(dsh, CellRef::new(header_range.start.row, header_range.start.col + offset)))
+            .filter(|header| !header.trim().is_empty())
+            .collect();
+        if requested.is_empty() {
+            (0..list.width()).collect()
+        } else {
+            let selected: Vec<u32> =
+                requested.iter().filter_map(|header| headers.iter().position(|source| source == header).map(|offset| offset as u32)).collect();
+            if selected.is_empty() {
+                return Err(EngineError::Other("The extract headers don't match any column of the list.".into()));
+            }
+            selected
+        }
+    } else {
+        (0..list.width()).collect()
+    };
     let first_data = list.start.row + 1;
     // Criteria rows → conditions.
     let mut rows: Vec<Vec<Cond>> = Vec::new();
@@ -124,7 +204,7 @@ pub(super) fn advanced_filter(s: &mut Session, p: &Json) -> Result<Json> {
                 if v.is_empty() && formula.is_none() {
                     continue;
                 }
-                let head = crate::display::cell_text(wb, csh, CellRef::new(crit.start.row, cc)).trim().to_lowercase();
+                let head = header_key(csh, CellRef::new(crit.start.row, cc));
                 match headers.iter().position(|h| !head.is_empty() && *h == head) {
                     Some(off) => conds.push(Cond::Compare(off as u32, v)),
                     None => match formula.and_then(|f| f.expr()) {
@@ -166,32 +246,65 @@ pub(super) fn advanced_filter(s: &mut Session, p: &Json) -> Result<Json> {
     for row in first_data..=list.end.row {
         let mut ok = matches_row(row);
         if ok && unique {
-            let key: Vec<String> =
-                (list.start.col..=list.end.col).map(|c| crate::display::cell_text(wb, sh, CellRef::new(row, c)).to_lowercase()).collect();
+            // Uniqueness keys by the value, as Excel's Unique records do: two numbers are the same
+            // record only when they are equal, however their formats display them, so 1.1 and 1.4
+            // shown as "1" stay two records and 1.10 shown one way is the same as 1.1 shown
+            // another (#3930).
+            let key: Vec<String> = output_cols
+                .iter()
+                .map(|offset| {
+                    let at = CellRef::new(row, list.start.col + *offset);
+                    match sh.value(at).scalar() {
+                        Value::Number(n) => format!("n:{:016x}", n.to_bits()),
+                        Value::Bool(b) => format!("b:{b}"),
+                        Value::Text(t) => format!("t:{}", t.trim().to_lowercase()),
+                        Value::Error(e) => format!("e:{e:?}"),
+                        _ => String::new(),
+                    }
+                })
+                .collect();
             ok = seen.insert(key);
         }
         keep.push((row, ok));
     }
     let matched = keep.iter().filter(|(_, k)| *k).count();
-    if let Some(t) = str_param(p, "copyTo") {
-        let (dsi, dest) = parse_range(wb, t, CMD)?;
-        let dest = dest.start;
+    if let Some((dsi, destination)) = copy_to {
+        let dest = destination.start;
         let mut rows_out: Vec<u32> = vec![list.start.row];
         rows_out.extend(keep.iter().filter(|(_, k)| *k).map(|(r, _)| *r));
-        let end =
-            dest.offset(rows_out.len() as i64 - 1, list.width() as i64 - 1).ok_or_else(|| bad(CMD, "the extract range exceeds the worksheet"))?;
+        let end = dest
+            .offset(rows_out.len() as i64 - 1, output_cols.len() as i64 - 1)
+            .ok_or_else(|| bad(CMD, "the extract range exceeds the worksheet"))?;
         let out_range = RangeRef::new(dest, end);
         if dsi == si && out_range.intersects(&list) {
             return Err(EngineError::Other("The extract range can't overlap the list range.".into()));
         }
+        // A shorter result clears the rows the last extract here wrote below it; cells no extract
+        // wrote are never touched (#4178).
+        let stale = previous_extract(wb, dsi, dest, (si, list), criteria);
+        let extract_formula =
+            format!("{}!{}", gridcraft_core::quote_sheet(&wb.sheet(dsi).ok_or(EngineError::NoDocument)?.name), absolute_a1(out_range));
+        let destination = wb.sheet(dsi).ok_or(EngineError::NoDocument)?;
+        let headers = RangeRef::new(dest, CellRef::new(dest.row, end.col));
+        // A merge crossing the extract's boundary would hide cells written under it, and a merge
+        // inside it is not what the extract shows: Excel refuses the first and clears the second.
+        for m in &destination.merges {
+            if !m.is_single() && m.intersects(&out_range) && !out_range.contains_range(m) {
+                return Err(EngineError::Other("The extract range can't cross a merged cell's boundary.".into()));
+            }
+        }
+        // Excel writes headers before refusing an intersecting body. Keep engine refusal
+        // atomic, while allowing a body write that replaces the spill's formula cell.
+        check_spill_targets(destination, &[headers], SpillReplacement::Whole)?;
+        check_spill_targets(destination, &[out_range], SpillReplacement::Anchor)?;
         let cells: Vec<(CellRef, Cell)> = rows_out
             .iter()
             .enumerate()
             .flat_map(|(i, row)| {
-                (list.start.col..=list.end.col).map(move |c| {
-                    let src = CellRef::new(*row, c);
+                output_cols.iter().enumerate().map(move |(j, offset)| {
+                    let src = CellRef::new(*row, list.start.col + *offset);
                     // The full output footprint was checked above.
-                    let to = CellRef::new(dest.row + i as u32, dest.col + c - list.start.col);
+                    let to = CellRef::new(dest.row + i as u32, dest.col + j as u32);
                     let style = sh.style_id(src);
                     (to, Cell { value: sh.value(src), formula: None, style, py: None })
                 })
@@ -199,7 +312,13 @@ pub(super) fn advanced_filter(s: &mut Session, p: &Json) -> Result<Json> {
             .collect();
         edit(s, |cx| {
             let shm = cx.sheet_mut(dsi)?;
-            let old: Vec<CellRef> = shm.cells.iter_range(out_range).map(|(c, _)| c).collect();
+            // A merge wholly inside the extract is not part of the result: unmerge it, as Excel
+            // shows the extract's separate cells, not one merged block.
+            shm.merges.retain(|m| !out_range.contains_range(m));
+            let mut old: Vec<CellRef> = shm.cells.iter_range(out_range).map(|(c, _)| c).collect();
+            if let Some(prev) = stale {
+                old.extend(shm.cells.iter_range(prev).map(|(c, _)| c).filter(|c| !out_range.contains(*c)));
+            }
             for c in &old {
                 shm.remove_cell(*c);
             }
@@ -212,6 +331,14 @@ pub(super) fn advanced_filter(s: &mut Session, p: &Json) -> Result<Json> {
             for c in out_range.iter() {
                 cx.touch(dsi, c);
             }
+            cx.wb.names.retain(|n| !(n.scope == Some(dsi) && n.name.eq_ignore_ascii_case(EXTRACT_NAME)));
+            cx.wb.names.push(gridcraft_model::DefinedName {
+                name: EXTRACT_NAME.into(),
+                scope: Some(dsi),
+                formula: extract_formula,
+                comment: String::new(),
+                hidden: true,
+            });
             Ok(())
         })?;
         return Ok(json!({"matched": matched, "range": out_range.a1()}));

@@ -7,14 +7,19 @@
 //! with `GRIDCRAFT_CONTROL_TOKEN`); [`Remote`](crate::Remote) reads it from the same places.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
+use sha2::Digest as _;
 
 /// Environment variable holding a token chosen by the user. The app uses it instead of making
 /// one (and writes no file); clients use it instead of reading the file.
 pub const TOKEN_ENV: &str = "GRIDCRAFT_CONTROL_TOKEN";
 /// The method of the handshake line.
 pub const AUTH_METHOD: &str = "auth";
+/// The method of the server's challenge line: the server speaks first and proves it holds the
+/// token before the token itself goes on the wire (#4573).
+pub const CHALLENGE_METHOD: &str = "authChallenge";
 /// Shortest token the app accepts from the user (a made one has 256 bits).
 pub const MIN_TOKEN_LEN: usize = 16;
 /// Longest first line the app reads from a peer that hasn't authenticated yet.
@@ -43,6 +48,79 @@ pub fn hex(bytes: &[u8]) -> String {
         s.push(char::from(DIGITS[usize::from(b & 15)]));
     }
     s
+}
+
+/// A server nonce: public by construction (it travels in the clear), mixed from the clock, the
+/// process and a counter, so a proof made for one connection never passes on another.
+pub fn fresh_nonce() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mix = n.rotate_left(17) ^ (std::process::id() as u64).rotate_left(31) ^ COUNTER.fetch_add(1, Ordering::Relaxed);
+    hex(&sha2::Sha256::digest(mix.to_le_bytes()))
+}
+
+/// HMAC-SHA256 keyed by the token (RFC 2104): the proof both sides exchange. A listener without
+/// the token can't make one, whatever it sees on the wire.
+pub fn token_mac(token: &str, data: &[u8]) -> String {
+    const BLOCK: usize = 64;
+    let mut key = [0u8; BLOCK];
+    let tk = token.as_bytes();
+    if tk.len() > BLOCK {
+        key[..32].copy_from_slice(&sha2::Sha256::digest(tk));
+    } else {
+        key[..tk.len()].copy_from_slice(tk);
+    }
+    let mut inner = sha2::Sha256::new();
+    inner.update(key.iter().map(|b| b ^ 0x36).collect::<Vec<u8>>());
+    inner.update(data);
+    let mut outer = sha2::Sha256::new();
+    outer.update(key.iter().map(|b| b ^ 0x5c).collect::<Vec<u8>>());
+    outer.update(inner.finalize());
+    hex(&outer.finalize())
+}
+
+/// The server's first line: a nonce the client answers with a MAC of.
+pub fn challenge_line(nonce: &str) -> String {
+    json!({"method": CHALLENGE_METHOD, "params": {"nonce": nonce}}).to_string()
+}
+
+/// The client's answer to a challenge: its MAC, with the nonce it got — the token itself stays
+/// off the wire.
+pub fn proof_line(id: u64, token: &str, nonce: &str) -> String {
+    json!({"id": id, "method": AUTH_METHOD, "params": {"proof": token_mac(token, nonce.as_bytes()), "nonce": nonce}}).to_string()
+}
+
+/// The authenticated reply, carrying the server's own MAC over the same nonce, so a squatter
+/// without the token can't make a client trust a forged `ok`.
+pub fn authenticated_reply(id: u64, token: &str, nonce: &str) -> Value {
+    json!({"id": id, "ok": true, "result": {"authenticated": true, "proof": token_mac(token, format!("{nonce}server").as_bytes())}})
+}
+
+/// Check a connection's first line against the nonce the server sent for it. `Ok` is the reply to
+/// send before serving further requests; `Err` is the reply for a refused connection, which the
+/// caller sends and then closes. The refusal is the same whatever was wrong, so it tells a
+/// stranger nothing.
+pub fn check_proof_line(line: &str, token: &str, nonce: &str) -> Result<Value, Value> {
+    let refused = || json!({"ok": false, "error": "authentication required"});
+    let msg: Value = serde_json::from_str(line.trim()).map_err(|_| refused())?;
+    if msg.get("method").and_then(Value::as_str) != Some(AUTH_METHOD) {
+        return Err(refused());
+    }
+    let proof = msg.get("params").and_then(|p| p.get("proof")).and_then(Value::as_str).unwrap_or("");
+    let given = msg.get("params").and_then(|p| p.get("nonce")).and_then(Value::as_str).unwrap_or("");
+    // The nonce must be the one this connection got, and the proof must be its MAC.
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    if !nonce.is_empty()
+        && constant_time_eq(given.as_bytes(), nonce.as_bytes())
+        && constant_time_eq(proof.as_bytes(), token_mac(token, nonce.as_bytes()).as_bytes())
+    {
+        Ok(authenticated_reply(serde_json::from_value::<u64>(id).unwrap_or(0), token, nonce))
+    } else {
+        Err(refused())
+    }
 }
 
 /// The handshake line a client sends first.

@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use gridcraft_core::RangeRef;
 use gridcraft_formula::quote_sheet;
 use gridcraft_model::{CalcMode, CalcSettings, PhoneticString, ShowObjects, Style, Visibility, Workbook, WorkbookView};
+use gridcraft_model::workbook::{MAX_SHEET_NAME_UNITS, sheet_name_key, sheet_name_prefix};
 use sha2::Digest as _;
 
 use crate::package::ZipOut;
@@ -22,6 +23,7 @@ pub const CT_CHART: &str = "application/vnd.openxmlformats-officedocument.drawin
 pub const CT_TABLE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml";
 pub const CT_COMMENTS: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml";
 pub const CT_VBA: &str = "application/vnd.ms-office.vbaProject";
+pub const CT_VBA_SIGNATURE: &str = "application/vnd.ms-office.vbaProjectSignature";
 pub const CT_THREADED_COMMENTS: &str = "application/vnd.ms-excel.threadedcomments+xml";
 pub const CT_PERSONS: &str = "application/vnd.ms-excel.person+xml";
 pub const REL_THREADED_COMMENT: &str = "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment";
@@ -146,6 +148,9 @@ pub struct Out {
     pub(crate) names: crate::array_formula::NameCache,
     /// The code of the Python cells written so far, in order: script `i` of the Python part.
     pub python_scripts: Vec<String>,
+    /// What the saved file works around, as the caller may want to tell the user (the writer's
+    /// counterpart of a read warning).
+    pub warnings: Vec<String>,
 }
 
 impl Out {
@@ -182,6 +187,14 @@ impl Out {
     }
     pub fn default_type(&mut self, ext: &str, ct: &str) {
         self.defaults.entry(ext.to_string()).or_insert_with(|| ct.to_string());
+    }
+    /// Reports something the saved file works around (kept, deduplicated and capped like a read
+    /// warning, so a pathological workbook cannot flood the caller).
+    pub fn warn(&mut self, msg: impl Into<String>) {
+        let m = msg.into();
+        if self.warnings.len() < 1000 && !self.warnings.contains(&m) {
+            self.warnings.push(m);
+        }
     }
 }
 
@@ -220,11 +233,13 @@ fn check_sheet_names(wb: &Workbook) -> Result<(), IoError> {
         let name = &sheet.name;
         let bad = if name.is_empty() {
             Some("is blank")
-        } else if name.chars().count() > 31 {
-            Some("is longer than 31 characters")
+        } else if sheet_name_prefix(name, MAX_SHEET_NAME_UNITS).len() < name.len() {
+            Some("is longer than 31 characters (most emoji count as two)")
         } else if name.chars().any(|c| matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']')) {
             Some("contains one of : \\ / ? * [ ]")
-        } else if !seen.insert(name.to_ascii_lowercase()) {
+        } else if name.starts_with('\'') || name.ends_with('\'') {
+            Some("begins or ends with an apostrophe")
+        } else if !seen.insert(sheet_name_key(name)) {
             Some("is used by another sheet")
         } else {
             None
@@ -232,6 +247,35 @@ fn check_sheet_names(wb: &Workbook) -> Result<(), IoError> {
         if let Some(why) = bad {
             return Err(IoError::Format(format!("sheet name \"{name}\" {why}; rename the sheet before saving as XLSX")));
         }
+    }
+    Ok(())
+}
+
+/// Check the same decompressed size ceilings as package opening before compressing any part.
+fn check_package_size<'a>(parts: impl Iterator<Item = (&'a str, usize)>) -> Result<(), IoError> {
+    use crate::package::{MAX_ENTRIES, MAX_PART, MAX_TOTAL};
+    let mib = |n: u64| n.div_ceil(1 << 20);
+    let mut total = 0u64;
+    for (index, (name, len)) in parts.enumerate() {
+        if index >= MAX_ENTRIES {
+            return Err(IoError::TooLarge(format!("the workbook would exceed {MAX_ENTRIES} XLSX parts, so it was not saved")));
+        }
+        let len = len as u64;
+        if len > MAX_PART {
+            return Err(IoError::TooLarge(format!(
+                "{name} would unpack to {} MiB, over the {} MiB limit for one XLSX part, so the workbook was not saved",
+                mib(len),
+                mib(MAX_PART)
+            )));
+        }
+        total = total.saturating_add(len);
+    }
+    if total > MAX_TOTAL {
+        return Err(IoError::TooLarge(format!(
+            "the workbook would unpack to {} MiB, over the {} MiB XLSX limit, so it was not saved",
+            mib(total),
+            mib(MAX_TOTAL)
+        )));
     }
     Ok(())
 }
@@ -263,7 +307,7 @@ fn append_file_sharing(w: &mut String, wb: &Workbook) {
 }
 
 pub fn write_xlsx(wb: &Workbook, kind: XlsxKind, functions: FunctionInfo) -> Result<Vec<u8>, IoError> {
-    write_xlsx_named_with(wb, kind, None, functions)
+    write_xlsx_named_with(wb, kind, None, functions).map(|(bytes, _)| bytes)
 }
 
 /// The `<workbookView>` attributes beyond `activeTab`: the window's display settings
@@ -288,8 +332,6 @@ fn workbook_view_attrs(wb: &Workbook) -> String {
     attrs
 }
 
-/// Writes the workbook for the file `book_name` (a bare file name). A PivotChart is bound to its
-/// PivotTable in Excel only when its link starts with the workbook in brackets.
 fn validate_xlsx_workbook(wb: &Workbook) -> Result<(), IoError> {
     if wb.sheets.is_empty() {
         return Err(IoError::Format("a workbook needs at least one sheet".into()));
@@ -300,7 +342,10 @@ fn validate_xlsx_workbook(wb: &Workbook) -> Result<(), IoError> {
     check_sheet_names(wb)
 }
 
-pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&str>, functions: FunctionInfo) -> Result<Vec<u8>, IoError> {
+/// Writes the workbook for the file `book_name` (a bare file name), with what the file works
+/// around (see [`crate::WriteReport`]); a PivotChart is bound to its PivotTable in Excel only
+/// when its link starts with the workbook in brackets.
+pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&str>, functions: FunctionInfo) -> Result<(Vec<u8>, crate::WriteReport), IoError> {
     validate_xlsx_workbook(wb)?;
     let mut out = Out {
         parts: vec![],
@@ -330,6 +375,7 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
         functions,
         names: Default::default(),
         python_scripts: vec![],
+        warnings: vec![],
     };
     out.kept.reserve_vml_blocks(wb);
     out.default_type("rels", "application/vnd.openxmlformats-package.relationships+xml");
@@ -356,7 +402,7 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
             extra_fmts.push(code);
         }
     }
-    let (styles, fmt_ids) = crate::styles::write_styles(wb, &out.dxfs, &extra_fmts, std::mem::take(&mut out.num_fmts));
+    let (styles, fmt_ids) = crate::styles::write_styles(wb, &mut out.dxfs, &extra_fmts, std::mem::take(&mut out.num_fmts));
     let fmt_id = |code: &str| crate::tables::builtin_id(code).or_else(|| fmt_ids.get(code).copied());
     pivots.finish(wb, &mut out, &fmt_id);
     crate::passthrough::finish_style_ids(&mut out, &fmt_id);
@@ -414,6 +460,14 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
     if let Some(data) = wb.vba_project.as_ref().filter(|_| kind.is_macro_enabled()) {
         wb_rels.add("vbaProject", "vbaProject.bin");
         out.part("xl/vbaProject.bin", Some(CT_VBA), data.to_vec());
+        // A signed project keeps its signature and its relationship part, which name each other:
+        // dropping the signature would present the same macros as unsigned.
+        if let Some(sig) = wb.vba_signature.as_ref() {
+            out.part("xl/vbaProjectSignature.bin", Some(CT_VBA_SIGNATURE), sig.to_vec());
+        }
+        if let Some(rels) = wb.vba_project_rels.as_ref() {
+            out.part("xl/_rels/vbaProject.bin.rels", None, rels.as_bytes().to_vec());
+        }
     }
     out.part("xl/_rels/workbook.xml.rels", None, wb_rels.xml().into_bytes());
 
@@ -443,6 +497,8 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
     if !company.is_empty() {
         let _ = write!(app, "<Company>{}</Company>", esc(&company));
     }
+    // InDesign expects this XLSX compatibility value (#4759).
+    app.push_str("<AppVersion>16.0300</AppVersion>");
     app.push_str("</Properties>");
     out.part("docProps/app.xml", Some("application/vnd.openxmlformats-officedocument.extended-properties+xml"), app.into_bytes());
     let mut root = Rels::default();
@@ -462,6 +518,7 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
         let _ = write!(ct, "<Override PartName=\"{}\" ContentType=\"{}\"/>", esc_attr(part), esc_attr(t));
     }
     ct.push_str("</Types>");
+    check_package_size(std::iter::once(("[Content_Types].xml", ct.len())).chain(out.parts.iter().map(|(name, data)| (name.as_str(), data.len()))))?;
     let mut zip = ZipOut::new();
     zip.add("[Content_Types].xml", ct.as_bytes())?;
     // Excel's order: rels, workbook rels, workbook, the rest, document properties last. libmagic (PHP
@@ -479,7 +536,8 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
     for (name, data) in &parts {
         zip.add(name, data)?;
     }
-    zip.finish()
+    let bytes = zip.finish()?;
+    Ok((bytes, crate::WriteReport { warnings: std::mem::take(&mut out.warnings) }))
 }
 
 struct WorkbookHeader<'a> {
@@ -592,9 +650,8 @@ fn write_sheets(
             Visibility::Hidden => " state=\"hidden\"",
             Visibility::VeryHidden => " state=\"veryHidden\"",
         };
-        let name: String = sheet.name.chars().take(31).collect();
         let sheet_id = ids.take(sheet.file_id);
-        let _ = write!(sheets_xml, "<sheet name=\"{}\" sheetId=\"{sheet_id}\"{state} r:id=\"{rid}\"/>", esc_attr(&name));
+        let _ = write!(sheets_xml, "<sheet name=\"{}\" sheetId=\"{sheet_id}\"{state} r:id=\"{rid}\"/>", esc_attr(&sheet.name));
     }
     sheets_xml.push_str(&kept.sheet_entries(wb.sheets.len(), true, &mut ids));
 
@@ -669,5 +726,5 @@ fn write_defined_names(wb: &Workbook, kept: &crate::passthrough::WorkbookKept, c
 const METADATA: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<metadata xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:xda=\"http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray\"><metadataTypes count=\"1\"><metadataType name=\"XLDAPR\" minSupportedVersion=\"120000\" copy=\"1\" pasteAll=\"1\" pasteValues=\"1\" merge=\"1\" splitFirst=\"1\" rowColShift=\"1\" clearFormats=\"1\" clearComments=\"1\" assign=\"1\" coerce=\"1\" cellMeta=\"1\"/></metadataTypes><futureMetadata name=\"XLDAPR\" count=\"1\"><bk><extLst><ext uri=\"{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}\"><xda:dynamicArrayProperties fDynamic=\"1\" fCollapsed=\"0\"/></ext></extLst></bk></futureMetadata><cellMetadata count=\"1\"><bk><rc t=\"1\" v=\"0\"/></bk></cellMetadata></metadata>";
 /// Writes a workbook with a caller-supplied file name and the default function facts.
 pub fn write_xlsx_named(wb: &Workbook, kind: XlsxKind, book_name: Option<&str>) -> Result<Vec<u8>, IoError> {
-    write_xlsx_named_with(wb, kind, book_name, FunctionInfo::default())
+    write_xlsx_named_with(wb, kind, book_name, FunctionInfo::default()).map(|(bytes, _)| bytes)
 }

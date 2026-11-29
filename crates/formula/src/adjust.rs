@@ -7,8 +7,17 @@ use crate::ast::{Anchor, Expr, RefKind, Reference, SheetSel, clamp_anchor};
 
 /// Copy/fill: relative parts move by `(dr, dc)`. References pushed off the sheet become `#REF!`.
 pub fn shift_relative(e: Expr, dr: i64, dc: i64) -> Expr {
+    shift_matching(e, dr, dc, |_| true)
+}
+
+/// Sorting a record shifts references on its own sheet while keeping references to other sheets.
+pub fn shift_relative_within(e: Expr, sheet: &str, dr: i64, dc: i64) -> Expr {
+    shift_matching(e, dr, dc, |reference| on_target(reference, sheet, sheet))
+}
+
+fn shift_matching(e: Expr, dr: i64, dc: i64, matches: impl Fn(&Reference) -> bool) -> Expr {
     e.map(&mut |x| match x {
-        Expr::Ref(r) => match shift_ref(r, dr, dc) {
+        Expr::Ref(r) if matches(&r) => match shift_ref(r, dr, dc) {
             Some(r) => Expr::Ref(r),
             None => Expr::Error(CellError::Ref),
         },
@@ -205,6 +214,68 @@ pub fn adjust_if_changed(e: &Expr, host: &str, target: &str, edit: &Edit) -> Opt
     changes(e, host, target, edit).then(|| adjust(e.clone(), host, target, edit))
 }
 
+/// Adjusts a defined name's definition after `edit` on sheet `target`.
+///
+/// A name stores the relative parts of its references as offsets from A1 (see
+/// [`shift_relative_wrapping`]): `=Sheet1!$A1` means "column A of the row that uses the name",
+/// whichever row that is. Inserting or deleting lines moves cells, not that meaning, so those parts
+/// stay as they are and only the absolute parts follow the edit, as in [`adjust`]. In a range or a
+/// span of rows or columns with one absolute and one relative end, only the absolute end moves, and
+/// the reference becomes `#REF!` when that end's line is deleted. Any other edit (a cut and paste,
+/// Insert Cells, Delete Cells) is adjusted exactly as [`adjust`] does.
+pub fn adjust_name(e: Expr, target: &str, edit: &Edit) -> Expr {
+    // Names are workbook-level, so an unqualified reference does not occur: no host sheet matches.
+    const NO_HOST: &str = "\u{0}";
+    e.map(&mut |x| match x {
+        Expr::Ref(r) if on_target(&r, NO_HOST, target) => match adjust_name_ref(r, edit) {
+            Some(r) => Expr::Ref(r),
+            None => Expr::Error(CellError::Ref),
+        },
+        other => other,
+    })
+}
+
+/// [`adjust_ref`] for a reference inside a defined name: inserting or deleting lines moves only
+/// the absolute ends, on the edited axis. The other axis, and every other edit, is untouched here.
+fn adjust_name_ref(r: Reference, edit: &Edit) -> Option<Reference> {
+    let (axis, at, count, insert) = match edit {
+        Edit::Insert { axis, at, count } => (*axis, *at, *count, true),
+        Edit::Delete { axis, at, count } => (*axis, *at, *count, false),
+        _ => return adjust_ref(r, edit),
+    };
+    let max = if axis == Axis::Rows { MAX_ROWS } else { MAX_COLS };
+    // One end of a reference on the edited axis: only an absolute one is a position that moves.
+    let end = |index: u32, absolute: bool| if absolute { map_index(index, at, count, insert, max) } else { Some(index) };
+    // Both ends of a span. Two absolute ends adjust as a span does (it grows, shrinks or moves);
+    // otherwise each end is judged on its own.
+    let span = |a: (u32, bool), b: (u32, bool)| match (a.1, b.1) {
+        (true, true) => map_span(a.0.min(b.0), a.0.max(b.0), at, count, insert, max),
+        _ => Some((end(a.0, a.1)?, end(b.0, b.1)?)),
+    };
+    let kind = match (&r.kind, axis) {
+        (RefKind::Cell(a), Axis::Rows) => RefKind::Cell(Anchor { row: end(a.row, a.row_abs)?, ..*a }),
+        (RefKind::Cell(a), Axis::Cols) => RefKind::Cell(Anchor { col: end(a.col, a.col_abs)?, ..*a }),
+        (RefKind::Range(a, b), Axis::Rows) => {
+            let (lo, hi) = span((a.row, a.row_abs), (b.row, b.row_abs))?;
+            RefKind::Range(Anchor { row: lo, ..*a }, Anchor { row: hi, ..*b })
+        }
+        (RefKind::Range(a, b), Axis::Cols) => {
+            let (lo, hi) = span((a.col, a.col_abs), (b.col, b.col_abs))?;
+            RefKind::Range(Anchor { col: lo, ..*a }, Anchor { col: hi, ..*b })
+        }
+        (RefKind::Rows(r0, a0, r1, a1), Axis::Rows) => {
+            let (lo, hi) = span((*r0, *a0), (*r1, *a1))?;
+            RefKind::Rows(lo, *a0, hi, *a1)
+        }
+        (RefKind::Cols(c0, a0, c1, a1), Axis::Cols) => {
+            let (lo, hi) = span((*c0, *a0), (*c1, *a1))?;
+            RefKind::Cols(lo, *a0, hi, *a1)
+        }
+        (k, _) => k.clone(),
+    };
+    Some(Reference { sheet: r.sheet, kind })
+}
+
 /// New position of an index after an insert (`None` never) or delete (`None` = deleted).
 fn map_index(v: u32, at: u32, count: u32, insert: bool, max: u32) -> Option<u32> {
     if insert {
@@ -336,6 +407,25 @@ fn adjust_ref(r: Reference, edit: &Edit) -> Option<Reference> {
 }
 
 /// Renames sheet references `old` → `new`.
+/// The formulas of a copied sheet: references that name the sheet `from` it was copied from point
+/// at the copy `to` instead, as in Excel (`=Source!A1*2` on the copy `Copied` becomes
+/// `=Copied!A1*2`). References to other sheets and 3-D spans are left as they are. `None` when
+/// the formula has no such reference.
+pub fn retarget_self_refs(e: &Expr, from: &str, to: &str) -> Option<Expr> {
+    let changed = e.clone().map(&mut |x| match x {
+        Expr::Ref(mut r) => {
+            if let SheetSel::Named(n) = &mut r.sheet
+                && n.eq_ignore_ascii_case(from)
+            {
+                *n = to.to_string();
+            }
+            Expr::Ref(r)
+        }
+        other => other,
+    });
+    (changed != *e).then_some(changed)
+}
+
 pub fn rename_sheet(e: Expr, old: &str, new: &str) -> Expr {
     e.map(&mut |x| match x {
         Expr::Ref(mut r) => {
@@ -362,6 +452,47 @@ pub fn rename_sheet(e: Expr, old: &str, new: &str) -> Expr {
         },
         other => other,
     })
+}
+
+/// A 3-D span whose end sheet `name` is moved past its other end shrinks to the neighbouring sheet
+/// that stays inside it, as in Excel: moving `Jan` after `Mar` turns `Jan:Mar` into `Feb:Mar`. A
+/// span that loses its far end this way and has only the other end left becomes a plain
+/// reference. `order` lists the sheet names before the move in tab order and `to` is the index
+/// the sheet takes. A move that keeps the two ends in order leaves the span as it is: it covers
+/// whatever sits between them. `None` when the formula has no such span.
+pub fn move_sheet_ends(e: &Expr, name: &str, order: &[String], to: usize) -> Option<Expr> {
+    let ends_at = |r: &Reference| matches!(&r.sheet, SheetSel::Span(a, b) if a.eq_ignore_ascii_case(name) || b.eq_ignore_ascii_case(name));
+    if !e.references().iter().any(|r| ends_at(r)) {
+        return None;
+    }
+    let from = order.iter().position(|o| o.eq_ignore_ascii_case(name))?;
+    // The tab order after the move.
+    let mut after: Vec<&String> = order.iter().collect();
+    let moved = after.remove(from);
+    after.insert(to.min(after.len()), moved);
+    let pos = |list: &[&String], n: &str| list.iter().position(|o| o.eq_ignore_ascii_case(n));
+    let before: Vec<&String> = order.iter().collect();
+    let changed = e.clone().map(&mut |x| match x {
+        Expr::Ref(mut r) if ends_at(&r) => {
+            if let SheetSel::Span(a, b) = &r.sheet
+                && let (Some(ia), Some(ib), Some(ja), Some(jb)) = (pos(&before, a), pos(&before, b), pos(&after, a), pos(&after, b))
+                && ia != ib
+                && (ia < ib) != (ja < jb)
+            {
+                // The moved end goes one sheet towards the other end; the span keeps its direction.
+                let moved_is_a = a.eq_ignore_ascii_case(name);
+                let (im, io) = if moved_is_a { (ia, ib) } else { (ib, ia) };
+                if let Some(inward) = order.get(if im < io { im + 1 } else { im.saturating_sub(1) }) {
+                    let other = if moved_is_a { b } else { a };
+                    let (na, nb) = if moved_is_a { (inward, other) } else { (other, inward) };
+                    r.sheet = if na.eq_ignore_ascii_case(nb) { SheetSel::Named(na.clone()) } else { SheetSel::Span(na.clone(), nb.clone()) };
+                }
+            }
+            Expr::Ref(r)
+        }
+        other => other,
+    });
+    (changed != *e).then_some(changed)
 }
 
 /// References to a deleted sheet become `#REF!`. `order` lists the sheet names (before the deletion) in tab order:

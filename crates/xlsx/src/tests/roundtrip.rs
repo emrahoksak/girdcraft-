@@ -8,7 +8,7 @@ use gridcraft_core::{CellError, CellRef, DateSystem, RangeRef, Value};
 use gridcraft_model::*;
 
 use crate::package::Package;
-use crate::{read_xlsx, write_xlsx};
+use crate::{XlsxKind, read_xlsx, write_xlsx, write_xlsx_as};
 
 fn at(a: &str) -> CellRef {
     CellRef::parse(a).unwrap()
@@ -366,6 +366,7 @@ fn sample() -> Workbook {
         data: png.into(),
         mime: "image/png".into(),
         alt: "Logo \"x\"".into(),
+        macro_: String::new(),
     });
     s.shapes.push(Shape {
         math: Default::default(),
@@ -977,6 +978,85 @@ fn vba_project_read_from_foreign_file() {
     assert!(wb.vba_project.is_some(), "VBA blob captured");
     assert!(rep.warnings.iter().any(|w| w.contains("not executed")), "{:?}", rep.warnings);
     let _ = vba;
+}
+
+#[test]
+fn vba_signature_roundtrip() {
+    // A signed project keeps its signature and the project part's relationships, which name each
+    // other: saving without them would present the same macros as unsigned (#4445).
+    let sig = b"\xd0\xcf\x11\xe0 fake vbaProjectSignature".to_vec();
+    let project_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProjectSignature" Target="vbaProjectSignature.bin"/></Relationships>"#;
+    let input = super::make_zip(&[
+        ("[Content_Types].xml", super::CT.as_bytes()),
+        ("_rels/.rels", super::ROOT_RELS.as_bytes()),
+        (
+            "xl/workbook.xml",
+            r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#.as_bytes(),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.bin"/></Relationships>"#.as_bytes(),
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#.as_bytes(),
+        ),
+        ("xl/vbaProject.bin", b"\xd0\xcf\x11\xe0 fake vbaProject".as_slice()),
+        ("xl/vbaProjectSignature.bin", sig.as_slice()),
+        ("xl/_rels/vbaProject.bin.rels", project_rels.as_bytes()),
+    ]);
+
+    let (wb, rep) = read_xlsx(&input).unwrap();
+    assert_eq!(wb.vba_signature.as_deref(), Some(&sig), "the signature is read from beside the project");
+    assert_eq!(wb.vba_project_rels.as_deref(), Some(project_rels), "the project part's relationships are read");
+    assert!(rep.warnings.iter().all(|w| !w.contains("signature")), "{:?}", rep.warnings);
+
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(write_xlsx(&wb).unwrap())).unwrap();
+    let mut written = vec![];
+    z.by_name("xl/vbaProjectSignature.bin").unwrap().read_to_end(&mut written).unwrap();
+    assert_eq!(written, sig, "the signature is written byte-identically");
+    let mut ct = String::new();
+    z.by_name("[Content_Types].xml").unwrap().read_to_string(&mut ct).unwrap();
+    assert!(ct.contains("application/vnd.ms-office.vbaProjectSignature"), "signature content type override: {ct}");
+    let mut rels = String::new();
+    z.by_name("xl/_rels/vbaProject.bin.rels").unwrap().read_to_string(&mut rels).unwrap();
+    assert_eq!(rels, project_rels, "the project part's relationships are written verbatim");
+
+    let (reopened, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    assert_eq!(reopened.vba_signature.as_deref(), Some(&sig), "the signature survives the round trip");
+    assert_eq!(reopened.vba_project_rels.as_deref(), Some(project_rels));
+
+    // Only a macro-enabled package carries the project and its signature, as Excel does.
+    let plain = write_xlsx_as(&wb, XlsxKind::Workbook);
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(plain)).unwrap();
+    assert!(z.by_name("xl/vbaProjectSignature.bin").is_err(), "a plain workbook has no signature");
+    assert!(z.by_name("xl/_rels/vbaProject.bin.rels").is_err(), "a plain workbook has no project relationships");
+}
+
+/// #4496: a list validation whose source names another sheet is read from behind Excel's
+/// `mc:AlternateContent` and saved back as a plain list.
+#[test]
+fn issue_4496_list_validation_source_survives_alternate_content() {
+    let bytes = super::minimal(
+        r#"<sheetData/><dataValidations count="1"><dataValidation type="list" allowBlank="1" showInputMessage="1" showErrorMessage="1" promptTitle="Pick" prompt="one" sqref="A1:A5"><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="x12ac:list"><x14:formula1 xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><xm:f>Data!$B$1:$B$4</xm:f></x14:formula1></mc:Choice><mc:Fallback><formula1>"one,two"</formula1></mc:Fallback></mc:AlternateContent></dataValidation></dataValidations>"#,
+        &[],
+        "",
+        "",
+    );
+    let (wb, rep) = read_xlsx(&bytes).unwrap();
+    let sheet = wb.sheet(0).unwrap();
+    assert_eq!(sheet.validations.len(), 1, "the validation is read: {:?}", rep.warnings);
+    let v = &sheet.validations[0];
+    assert_eq!(v.kind, ValidationKind::List);
+    assert_eq!(v.input_title, "Pick", "the rule's own attributes are read");
+    assert_eq!(v.f1, "=Data!$B$1:$B$4", "the source comes from the choice, not the fallback");
+
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(write_xlsx(&wb).unwrap())).unwrap();
+    let mut xml = String::new();
+    z.by_name("xl/worksheets/sheet1.xml").unwrap().read_to_string(&mut xml).unwrap();
+    assert!(xml.contains(r#"<dataValidation type="list""#), "{xml}");
+    assert!(xml.contains("<formula1>Data!$B$1:$B$4</formula1>"), "saved as a plain list formula: {xml}");
+    assert!(!xml.contains("AlternateContent"), "no alternate content is written back: {xml}");
 }
 
 fn sheet1_xml(bytes: &[u8]) -> (String, bool) {
@@ -2548,4 +2628,102 @@ fn issue_778_full_workbook_import_save_reopen_roundtrip() {
     assert!(out_ext_rels.contains("file:///C:/never/opened/Book2.xlsx") && out_ext_rels.contains("TargetMode=\"External\""), "{out_ext_rels}");
     let out_chart = read_part("xl/charts/chart1.xml");
     assert!(out_chart.contains("<c:numCache>") && out_chart.contains("<c:v>42.5</c:v>"), "{out_chart}");
+}
+
+/// #2805: a text box whose text is linked to a cell (`xdr:sp textlink`) keeps the link and the
+/// cached cell text on save; the link is not evaluated, the cached text is what stands in.
+#[test]
+fn issue_2805_cell_linked_text_box_keeps_its_link_and_cached_text() {
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#;
+    let drawing = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+<xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>4</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+<xdr:sp macro="" textlink="Data!B2"><xdr:nvSpPr><xdr:cNvPr id="2" name="TextBox 1"/><xdr:cNvSpPr txBox="1"/></xdr:nvSpPr>
+<xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1828800" cy="571500"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr>
+<xdr:txBody><a:bodyPr vertOverflow="clip" wrap="square" rtlCol="0" anchor="t"/><a:lstStyle/>
+<a:p><a:fld id="{B8D442C9-3F8B-4C26-8D3E-9D1A2C7E4F10}"><a:rPr lang="en-US"/><a:t>42.5</a:t></a:fld></a:p>
+</xdr:txBody></xdr:sp><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#;
+    let bytes = super::minimal(
+        r#"<sheetData/><drawing r:id="rId1"/>"#,
+        &[("xl/worksheets/_rels/sheet1.xml.rels", rels), ("xl/drawings/drawing1.xml", drawing)],
+        "",
+        "",
+    );
+    let (wb, _) = read_xlsx(&bytes).unwrap();
+    let shape = &wb.sheet(0).unwrap().shapes[0];
+    assert_eq!(shape.text, "42.5", "the field's cached text is the displayed text");
+    assert_eq!(shape.format.textlink, "Data!B2");
+
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(write_xlsx(&wb).unwrap())).unwrap();
+    let mut saved = String::new();
+    zip.by_name("xl/drawings/drawing1.xml").unwrap().read_to_string(&mut saved).unwrap();
+    assert!(saved.contains(r#"textlink="Data!B2""#), "the link is written back: {saved}");
+    assert!(saved.contains("<a:t>42.5</a:t>"), "the cached text survives as a run: {saved}");
+
+    let (reopened, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    let after = &reopened.sheet(0).unwrap().shapes[0];
+    assert_eq!(after.text, "42.5");
+    assert_eq!(after.format.textlink, "Data!B2");
+}
+
+/// #4502: `sheetFormatPr zeroHeight="1"` (rows hidden by default) survives open and save. Rows
+/// with an element show (even one with nothing on it), a row element marked hidden stays hidden,
+/// and every row without an element stays hidden, through to the last row of the sheet.
+#[test]
+fn rows_hidden_by_default_survive_a_round_trip() {
+    use gridcraft_core::{CellRef, MAX_ROWS};
+    let row = |r: u32, extra: &str| format!(r#"<row r="{r}"{extra}><c r="A{r}"><v>{r}</v></c></row>"#);
+    let body = format!(
+        r#"<sheetFormatPr defaultRowHeight="15" zeroHeight="1"/><sheetData>{}{}{}{}<row r="5"/>{}{}</sheetData>"#,
+        row(1, ""),
+        row(2, ""),
+        row(3, ""),
+        row(4, r#" ht="30" customHeight="1""#),
+        row(9, r#" hidden="1""#),
+        row(120, "")
+    );
+    let check = |wb: &gridcraft_model::Workbook, what: &str| {
+        let s = wb.sheet(0).unwrap();
+        assert!(s.rows_hidden_by_default, "{what}");
+        for r in [0, 1, 2, 3, 4, 119] {
+            assert!(!s.is_row_hidden(r), "{what}: row {}", r + 1);
+        }
+        for r in [5, 8, 118, 120, MAX_ROWS - 1] {
+            assert!(s.is_row_hidden(r), "{what}: row {}", r + 1);
+        }
+        assert_eq!(s.value(CellRef::new(8, 0)), gridcraft_core::Value::Number(9.0), "{what}");
+        assert!((s.row_height(3) - crate::tables::pt_to_px(30.0)).abs() < 0.01, "{what}");
+    };
+    let (wb, _) = read_xlsx(&super::minimal(&body, &[], "", "")).unwrap();
+    check(&wb, "opened");
+    let saved = write_xlsx(&wb).unwrap();
+    let xml = part_text(&saved, "xl/worksheets/sheet1.xml");
+    assert!(xml.contains(r#"zeroHeight="1""#), "{xml}");
+    // The bare row 5 is written so it still shows.
+    assert!(xml.contains(r#"<row r="5"/>"#), "{xml}");
+    let (back, _) = read_xlsx(&saved).unwrap();
+    check(&back, "saved and reopened");
+}
+
+/// A row that has cells but no entry on a sheet with rows hidden by default is written hidden,
+/// so the saved file hides it as the sheet did; without the setting no attribute is added.
+#[test]
+fn rows_without_an_entry_are_written_hidden_when_rows_are_hidden_by_default() {
+    use gridcraft_core::{CellRef, Value};
+    let mut wb = gridcraft_model::Workbook::new();
+    let s = wb.sheet_mut(0).unwrap();
+    s.set_value(CellRef::new(6, 0), Value::Number(7.0));
+    let plain = part_text(&write_xlsx(&wb).unwrap(), "xl/worksheets/sheet1.xml");
+    assert!(!plain.contains("zeroHeight") && !plain.contains("hidden=\"1\""), "{plain}");
+    wb.sheet_mut(0).unwrap().rows_hidden_by_default = true;
+    let xml = part_text(&write_xlsx(&wb).unwrap(), "xl/worksheets/sheet1.xml");
+    assert!(xml.contains(r#"<row r="7" hidden="1">"#), "{xml}");
+    let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    assert!(back.sheet(0).unwrap().is_row_hidden(6));
+}
+
+fn part_text(bytes: &[u8], name: &str) -> String {
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut t = String::new();
+    z.by_name(name).unwrap().read_to_string(&mut t).unwrap();
+    t
 }

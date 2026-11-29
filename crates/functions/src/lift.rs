@@ -57,6 +57,14 @@ fn reject_multi_cell_refs(spec: &FnSpec, args: &[Arg]) -> Option<Vec<Arg>> {
 /// needles does `n` x (vector length) work. Their search arguments don't lift.
 const SCANS: &[&str] = &["VLOOKUP", "HLOOKUP", "LOOKUP", "MATCH", "XLOOKUP", "XMATCH"];
 
+/// Statistical functions whose every call sorts or scans its whole array argument, so a call
+/// lifted over `n` needle values (a rank, percentile or forecast point) does `n` x (array length)
+/// work, like the [`SCANS`] lookups. Without the metering, `LARGE(SEQUENCE(n), SEQUENCE(n))` does
+/// needles x array_len work outside the budget and runs for hours on open (#4572).
+const STAT_SCANS: &[&str] = &[
+    "LARGE", "SMALL", "RANK", "PERCENTILE", "QUARTILE", "TRIMMEAN", "FORECAST", "T.TEST", "TTEST",
+];
+
 /// Work budget of a lifted [`SCANS`] lookup: needle cells times the length of the longest vector
 /// it searches (the longest dimension of its largest non-lifted array). Each needle re-reads and
 /// scans the vector (about 8 ns per entry), so without a cap a one-cell formula such as
@@ -65,7 +73,8 @@ const SCANS: &[&str] = &["VLOOKUP", "HLOOKUP", "LOOKUP", "MATCH", "XLOOKUP", "XM
 /// case to a few seconds and still admits 5,000 needles over a 100,000-row table.
 ///
 /// The same budget covers all the work of a lifted call added up across its elements: criteria
-/// aggregates rescanning their ranges, period loops, and array results built per element.
+/// aggregates rescanning their ranges, the [`STAT_SCANS`] functions rescanning their arrays,
+/// period loops, and array results built per element.
 const LIFTED_SCAN_BUDGET: usize = 500_000_000;
 
 /// Criteria aggregates: every call tests each cell of its ranges against its criteria, so a call
@@ -84,7 +93,7 @@ const PERIOD_COST: usize = 16;
 /// a [`SCANS`] lookup searches, or every cell a [`CRITERIA`] aggregate tests. 0 for other
 /// functions.
 fn scan_len(spec: &FnSpec, args: &[Arg]) -> usize {
-    let scans = SCANS.contains(&spec.name);
+    let scans = SCANS.contains(&spec.name) || STAT_SCANS.contains(&spec.name);
     if !scans && !CRITERIA.contains(&spec.name) {
         return 0;
     }

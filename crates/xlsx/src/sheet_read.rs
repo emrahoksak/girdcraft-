@@ -7,7 +7,7 @@ use craft_xlsx::{
     CellFormula as CraftFormula, CellValue as CraftValue, FormulaKind as CraftFormulaKind, Row as CraftRow, SheetEntry as CraftSheetEntry,
     SheetKind as CraftSheetKind, SheetPart as CraftSheetPart, Visibility as CraftVisibility,
 };
-use gridcraft_core::date::{serial_from_ymd, time_fraction};
+use gridcraft_core::date::{days_in_month, serial_from_ymd, time_fraction};
 use gridcraft_core::{CellError, CellRef, DateSystem, MAX_COLS, MAX_ROWS, RangeRef, Value};
 use gridcraft_formula::Expr;
 use gridcraft_model::{
@@ -17,7 +17,7 @@ use gridcraft_model::{
 };
 
 use crate::IoError;
-use crate::fmla::{from_file, unwrap_google_sheets};
+use crate::fmla::{from_file, mentions_dummy_function, unwrap_google_sheets};
 use crate::package::{Rel, craft_error};
 use crate::read::Ctx;
 use crate::styles::read_color;
@@ -166,9 +166,13 @@ const MAX_DYNAMIC_CELLS: u64 = 16_000_000;
 /// so adversarial range counts can't make each cell scan a long list (a real workbook has a
 /// handful of ranges).
 const MAX_DYNAMIC_CHECKS: u64 = 16_000_000;
-/// Most conditional-format range cells one sheet keeps, over all rules of an element: every
-/// rule copies its element's whole range list, so rules × ranges must stay bounded.
-const MAX_COND_CELLS: u64 = 4_000_000;
+/// Most conditional-format range entries one sheet keeps, summed over all its rules: every rule
+/// copies its element's whole range list, so rules × ranges must stay bounded. Ranges are
+/// counted, not the cells they cover: a range is a fixed-size entry whatever its area, and
+/// whole-column or whole-row ranges (`H1:H1048576`) are common in real workbooks (#3066).
+/// Evaluation looks a cell up in the ranges and clips statistics to the used range, so area
+/// costs nothing.
+const MAX_COND_RANGES: u64 = 4_000_000;
 
 fn from_craft_el(e: &craft_xml::El) -> El {
     let name = e.name.split_once(':').map_or(e.name.as_str(), |(_, local)| local).to_string();
@@ -252,6 +256,9 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
     if too_many_merges {
         cx.warn(format!("sheet \"{name}\" is damaged: more than {} merge cells", crate::xml::MAX_XML_NODES));
     }
+    // Rows hidden by default (#4502): set before the rows, so a row element with nothing on it
+    // still gets an entry and shows.
+    sheet.rows_hidden_by_default = sheet_part.features.format.as_ref().and_then(|f| f.zero_height).unwrap_or(false);
     for row in &rows {
         read_craft_row(cx, &mut sheet, &mut st, row).map_err(craft_error)?;
     }
@@ -315,14 +322,17 @@ fn apply_craft_sheet_part(
         apply_craft_view(v, sheet);
     }
     let mut fit_to_page = false;
-    let mut cf_kept_cells = 0u64;
+    let mut cf_ranges_left = MAX_COND_RANGES;
     cx.cf_ext_ids.clear();
     for cf in &sp.features.conditional_formats {
-        read_cf(cx, &from_craft_el(&cf.to_el()), sheet, &mut cf_kept_cells);
+        read_cf(cx, &from_craft_el(&cf.to_el()), sheet, &mut cf_ranges_left);
     }
-    if let Some(vals) = &sp.features.validations {
-        for v in &vals.items {
-            if let Some(val) = read_validation(&from_craft_el(&v.to_el())) {
+    // Validations, from the raw tree rather than the craft reader's items: those are rebuilt from
+    // a model that carries only the plain formulas, so a list source Excel kept behind
+    // `mc:AlternateContent` (a list whose source names another sheet) would be lost (#4496).
+    if let Some(dvs) = sp.root.elements().find(|e| e.name == "dataValidations") {
+        for v in from_craft_el(dvs).kids("dataValidation") {
+            if let Some(val) = read_validation(v) {
                 sheet.validations.push(val);
             }
         }
@@ -358,12 +368,13 @@ fn apply_craft_sheet_part(
                         delete_rows: !e.flag("deleteRows", true),
                         sort: !e.flag("sort", true),
                         autofilter: !e.flag("autoFilter", true),
+                        scenarios: !e.flag("scenarios", true),
                     });
                 }
             }
             "protectedRanges" => read_protected_ranges(&from_craft_el(child), sheet),
             "autoFilter" => sheet.autofilter = read_autofilter(cx, &from_craft_el(child)),
-            "extLst" => read_ext(cx, &from_craft_el(child), sheet, &mut cf_kept_cells),
+            "extLst" => read_ext(cx, &from_craft_el(child), sheet, &mut cf_ranges_left),
             _ => {}
         }
     }
@@ -520,6 +531,8 @@ fn apply_craft_view(v: &craft_xlsx::SheetView, sheet: &mut Sheet) {
     sheet.show_headings = v.show_row_col_headers.unwrap_or(true);
     sheet.show_formulas = v.show_formulas.unwrap_or(false);
     sheet.show_zeros = v.show_zeros.unwrap_or(true);
+    sheet.show_ruler = v.show_ruler.unwrap_or(true);
+    sheet.show_white_space = v.show_white_space.unwrap_or(true);
     sheet.show_outline_symbols = v.show_outline_symbols.unwrap_or(true);
     sheet.right_to_left = v.right_to_left.unwrap_or(false);
     sheet.view = v.view.as_deref().and_then(gridcraft_model::SheetViewMode::parse).unwrap_or_default();
@@ -745,7 +758,7 @@ fn read_craft_row(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, row: &
     if let Some(s) = row.style {
         info.style = Some(cx.style(Some(s)));
     }
-    if info != LineInfo::default() {
+    if info != LineInfo::default() || sheet.rows_hidden_by_default {
         sheet.rows.insert(r, info);
     }
     for c in &row.cells {
@@ -867,6 +880,13 @@ fn read_craft_formula_text(
     {
         model = u;
         *unwrapped = true;
+    } else if mentions_dummy_function(&model) {
+        // The wrapper survived, so the cell keeps the cached value and the formula reads `#NAME?`;
+        // say so instead of changing the numbers silently.
+        cx.warn(format!(
+            "cell {}: the formula Google Sheets exported holds a function this app can't calculate, so it shows the saved value instead of recalculating",
+            pos.a1()
+        ));
     }
     let text = model.as_str();
     match f.kind {
@@ -939,7 +959,21 @@ fn read_craft_formula_text(
 
 /// `2024-03-15`, `2024-03-15T10:30:00Z`, `10:30:00` → serial.
 pub fn parse_iso_datetime(s: &str, sys: DateSystem) -> Option<f64> {
-    parse_iso_datetime_with(s, |y, m, d| serial_from_ymd(sys, y, m, d))
+    if s.trim_end_matches('Z').is_empty() {
+        return None;
+    }
+    // A typed ISO date is a Gregorian date, independent of DATE's normalization rules.
+    parse_iso_datetime_with(s, |year, month, day| {
+        let (y, m, d) = (i32::try_from(year).ok()?, u32::try_from(month).ok()?, u32::try_from(day).ok()?);
+        let first_year = match sys {
+            DateSystem::D1900 => 1900,
+            DateSystem::D1904 => 1904,
+        };
+        if !(first_year..=9999).contains(&y) || d > days_in_month(y, m) {
+            return None;
+        }
+        serial_from_ymd(sys, year, month, day)
+    })
 }
 
 /// [`parse_iso_datetime`] with `ymd` turning the date part (year, month 1–12, day 1–31) into a serial.
@@ -962,8 +996,9 @@ pub(crate) fn parse_iso_datetime_with(s: &str, ymd: impl Fn(i64, i64, i64) -> Op
         serial = ymd(y, m, d)?;
     }
     if let Some(t) = time {
-        // Drop a time-zone offset.
-        let t = t.split(['+']).next().unwrap_or(t);
+        // Drop a time-zone offset, positive or negative: the time of day itself carries no sign,
+        // so the wall clock the writer meant is kept either way.
+        let t = t.split(['+', '-']).next().unwrap_or(t);
         let mut it = t.split(':');
         let h: f64 = it.next()?.parse().ok()?;
         let mi: f64 = it.next().unwrap_or("0").parse().ok()?;
@@ -1016,7 +1051,7 @@ pub fn parse_sqref(s: Option<&str>) -> Vec<RangeRef> {
 }
 
 /// Worksheet extensions: x14 data validations and sparklines.
-fn read_ext(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet, cf_kept_cells: &mut u64) {
+fn read_ext(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet, cf_ranges_left: &mut u64) {
     for ext in e.kids("ext") {
         crate::extlist::read_sheet_ext(cx, ext);
         for c in &ext.children {
@@ -1045,7 +1080,7 @@ fn read_ext(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet, cf_kept_cells: &mut u64
                         }
                     }
                 }
-                "conditionalFormattings" => read_x14_cf(cx, c, sheet, cf_kept_cells),
+                "conditionalFormattings" => read_x14_cf(cx, c, sheet, cf_ranges_left),
                 _ => {}
             }
         }
@@ -1108,6 +1143,7 @@ mod tests {
             phonetics: vec![],
             xf_map: vec![],
             dxfs: vec![],
+            dxf_filter_colors: vec![],
             palette: vec![],
             date_system: DateSystem::D1900,
             styles: Default::default(),

@@ -201,8 +201,11 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, sheet: &mut Sheet) -> Result<(
                         continue;
                     };
                     let alt = obj.path(&["nvPicPr", "cNvPr"]).and_then(|c| c.attr("descr")).unwrap_or("").to_string();
+                    // The macro a picture is assigned to (`<xdr:pic macro="[0]!Module1.Proc"`), as
+                    // Excel writes on .xlsm; without it the assignment is lost on save.
+                    let macro_ = obj.attr("macro").unwrap_or("").to_string();
                     let id = cx.next_object_id();
-                    sheet.images.push(Image { id, anchor, data: data.into(), mime: mime_for(&target).to_string(), alt });
+                    sheet.images.push(Image { id, anchor, data: data.into(), mime: mime_for(&target).to_string(), alt, macro_ });
                 }
                 "graphicFrame" => {
                     let Some(gd) = obj.path(&["graphic", "graphicData"]) else { continue };
@@ -325,9 +328,15 @@ fn read_shape(obj: &El, anchor: Anchor) -> Option<Shape> {
     }
     let fill = sp.child("solidFill").and_then(dml_color).unwrap_or_default();
     let line = ln.and_then(|l| l.child("solidFill")).and_then(dml_color).unwrap_or_default();
-    let text = tb.map(|tb| if has_math { math_body_text(tb) } else { body_text(tb) }).unwrap_or_default();
+    // A cell-linked text box (`xdr:sp textlink="Sheet1!A1"`) holds no runs: its paragraphs carry a
+    // field (`a:fld`) with the cell text as it was last saved, which is what stands in for the
+    // text. The link itself is kept, not evaluated.
+    let text = tb
+        .map(|tb| if has_math { math_body_text(tb) } else if tb.kids("p").any(|p| p.child("r").is_some()) { body_text(tb) } else { fld_text(tb) })
+        .unwrap_or_default();
     let mut format = read_text_format(obj.child("txBody"));
     format.no_line = ln.is_some_and(|l| l.child("noFill").is_some());
+    format.textlink = obj.attr("textlink").unwrap_or("").to_string();
     let rotation = sp
         .child("xfrm")
         .and_then(|x| x.attr("rot"))
@@ -531,6 +540,12 @@ fn body_text(tb: &El) -> String {
     tb.kids("p").map(|p| p.kids("r").filter_map(|r| r.child("t")).map(|t| t.text.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n")
 }
 
+/// The text of a text body without runs: the cached cell text each paragraph's field (`a:fld`)
+/// holds, joined with newlines like [`body_text`].
+fn fld_text(tb: &El) -> String {
+    tb.kids("p").map(|p| p.kids("fld").filter_map(|f| f.child("t")).map(|t| t.text.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n")
+}
+
 /// A rejected Office Math box still needs its visible run text. Do not reinterpret
 /// that text as LaTeX. Keep traversal and output bounded independently of conversion.
 fn math_body_text(tb: &El) -> String {
@@ -653,6 +668,9 @@ pub fn write_drawing(sheet: &Sheet, theme: &Theme, objs: &[Obj<'_>]) -> String {
             Obj::Image(img, rid) => {
                 let placement = to_placement(sheet, &img.anchor);
                 let mut anchor = CraftAnchor::picture(placement, id as u32, &format!("Picture {}", id - 1), &img.alt, rid);
+                // A picture's macro assignment rides on the pic element (`macro="[0]!Module1.Proc"`);
+                // an empty string writes the attribute empty, as Excel does for unassigned pictures.
+                anchor.object.set_attr("macro", &img.macro_);
                 if let Some(ext) = anchor.object.child_mut("xdr:spPr").and_then(|sp| sp.child_mut("a:xfrm")).and_then(|x| x.child_mut("a:ext")) {
                     let e = |v: f32| ((v.max(0.0) as f64) * EMU_PER_PX).round() as i64;
                     ext.set_attr("cx", e(img.anchor.width));
@@ -721,9 +739,12 @@ fn write_plain_shape(s: &mut String, sh: &Shape, id: usize, theme: &Theme) {
         ShapeKind::TextBox | ShapeKind::WordArt | ShapeKind::Equation => ("rect", true),
         ShapeKind::Icon | ShapeKind::Ink => ("rect", false),
     };
+    // The link a cell-linked text box was read with (`xdr:sp textlink`) is written back; the text
+    // below stays the cached one, not the cell's current value.
     let _ = write!(
         s,
-        "<xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr><xdr:cNvPr id=\"{id}\" name=\"Shape {}\"/><xdr:cNvSpPr{}/></xdr:nvSpPr><xdr:spPr>{}<a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom>",
+        "<xdr:sp macro=\"\" textlink=\"{}\"><xdr:nvSpPr><xdr:cNvPr id=\"{id}\" name=\"Shape {}\"/><xdr:cNvSpPr{}/></xdr:nvSpPr><xdr:spPr>{}<a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom>",
+        esc_attr(&sh.format.textlink),
         id - 1,
         if tx { " txBox=\"1\"" } else { "" },
         xfrm_rot(&sh.anchor, "a:xfrm", sh.rotation)

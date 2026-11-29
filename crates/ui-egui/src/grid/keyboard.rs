@@ -4,15 +4,59 @@ use super::menus::is_checkbox;
 use super::selection::add_mode_move;
 use super::{CellRef, Drag, SelectionMode, Sheet, SheetApp, json};
 
+pub(crate) const SHEET_KEY_FILTER: egui::EventFilter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
+
+pub(super) fn focus_sheet_widget(resp: &egui::Response) {
+    resp.ctx.memory_mut(|memory| {
+        memory.request_focus_with_filter(resp.id, SHEET_KEY_FILTER);
+        memory.move_focus(egui::FocusDirection::None);
+    });
+}
+
+fn cell_editor_ids() -> [egui::Id; 2] {
+    [egui::Id::unique("gridcraft.cell_editor"), egui::Id::unique("gridcraft.formula_bar")]
+}
+
+fn overlay_owns_keyboard(app: &SheetApp, ctx: &egui::Context) -> bool {
+    app.backstage.is_some()
+        || app.dialog.is_some()
+        || app.message.is_some()
+        || app.macros.question.is_some()
+        || app.text_box_editor.is_some()
+        || app.grid.hf_edit.is_some()
+        || app.grid.filter_menu.is_some()
+        || app.grid.fill_menu.is_some()
+        || app.grid.context_menu.is_some()
+        || app.grid.object_menu.is_some()
+        || app.grid.header_menu.is_some()
+        || app.grid.list_picker.is_some()
+        || app.grid.renaming_tab.is_some()
+        || app.grid.quick_analysis.open.is_some()
+        || matches!(app.grid.drag, Drag::Fill { menu: true, .. })
+        || egui::Popup::is_any_open(ctx)
+}
+
+/// Prevent a first-pass Tab or arrow from moving focus into the ribbon before the sheet is drawn.
+pub(crate) fn guard_sheet_focus(app: &SheetApp, ctx: &egui::Context) {
+    if overlay_owns_keyboard(app, ctx) || app.editor.as_ref().is_some_and(|editor| editor.python) {
+        return;
+    }
+    let focused = ctx.memory(|memory| memory.focused());
+    if focused.is_none() || focused == app.grid.widget_id || focused.is_some_and(|id| cell_editor_ids().contains(&id)) {
+        ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    }
+}
+
 /// Whether something other than the grid owns the keyboard this frame: an editor, a dialog, a
 /// message, a menu or another focused widget. Kept out of [`keyboard`] to hold its complexity
 /// within the workspace limit.
 fn keyboard_elsewhere(app: &SheetApp, ctx: &egui::Context, resp: &egui::Response) -> bool {
     // Focus left on an editor that no longer exists goes back to the grid.
-    let stale = [egui::Id::unique("gridcraft.cell_editor"), egui::Id::unique("gridcraft.formula_bar"), crate::text_box::editor_id()];
+    let [cell, formula] = cell_editor_ids();
+    let stale = [cell, formula, crate::text_box::editor_id()];
     let editing = app.editor.is_some() || app.text_box_editor.is_some();
     if !editing && ctx.memory(|m| m.focused()).is_some_and(|f| stale.contains(&f)) {
-        resp.request_focus();
+        focus_sheet_widget(resp);
     }
     let other_focus = ctx.memory(|m| m.focused()).is_some_and(|f| f != resp.id && (editing || !stale.contains(&f)));
     // An open filter menu owns the keyboard even when a click inside it left focus on nothing (#1516).
@@ -36,12 +80,10 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
         return;
     }
     if ctx.memory(|m| m.focused()).is_none() {
-        resp.request_focus();
+        focus_sheet_widget(resp);
     }
     // The grid owns arrows, Tab and Escape (egui would otherwise move focus between widgets).
-    ctx.memory_mut(|m| {
-        m.set_focus_lock_filter(resp.id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true })
-    });
+    ctx.memory_mut(|m| m.set_focus_lock_filter(resp.id, SHEET_KEY_FILTER));
     request_grid_ime(app, ctx, resp, geo, sh);
     crate::formula_bar::restore_editor_input(app, ctx);
     let events = ctx.input(|i| i.events.clone());
@@ -202,6 +244,7 @@ fn extend_seed(mut text: String, mut consumed: usize, events: impl Iterator<Item
                 text.push_str(&part);
                 consumed = index;
             }
+            Event::Ime(egui::ImeEvent::Preedit { .. }) => {}
             Event::Key {
                 key:
                     Key::Enter

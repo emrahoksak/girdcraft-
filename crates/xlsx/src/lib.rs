@@ -194,6 +194,13 @@ impl XlsxKind {
     }
 }
 
+/// What a lenient write worked around (the writer's counterpart of [`ReadReport`]): the file is
+/// saved, but a reader of it may flag or lose something.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WriteReport {
+    pub warnings: Vec<String>,
+}
+
 /// Writes a workbook as an `.xlsx` package, or as an `.xlsm` one when it holds a VBA project,
 /// with the default [`FunctionInfo`].
 pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>, IoError> {
@@ -219,7 +226,13 @@ pub fn write_xlsx_named(wb: &Workbook, kind: XlsxKind, book_name: &str) -> Resul
 
 /// Writes a workbook with caller-supplied function facts and file name.
 pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: &str, functions: FunctionInfo) -> Result<Vec<u8>, IoError> {
-    write::write_xlsx_named_with(wb, kind, Some(book_name), functions)
+    write::write_xlsx_named_with(wb, kind, Some(book_name), functions).map(|(bytes, _)| bytes)
+}
+
+/// [`write_xlsx_named_with`] that also reports what the saved file works around
+/// ([`WriteReport::warnings`], the writer's counterpart of [`ReadReport::warnings`]).
+pub fn write_xlsx_reported(wb: &Workbook, kind: XlsxKind, book_name: Option<&str>, functions: FunctionInfo) -> Result<(Vec<u8>, WriteReport), IoError> {
+    write::write_xlsx_named_with(wb, kind, book_name, functions)
 }
 
 /// CSV import options.

@@ -72,6 +72,12 @@ fn denied_script_step(id: &str, params: &Json) -> Option<String> {
     if params.get("path").is_some() {
         return Some(format!("scripts can't pass a file `path` to `{id}`"));
     }
+    // A stored step's own `approve` flag is never consent: trusting the workbook would otherwise
+    // let a script approve a file-writing macro or button for the whole session by itself. A step
+    // that really needs approval raises it, and the interactive host asks.
+    if params.get("approve").and_then(Json::as_bool) == Some(true) {
+        return Some(format!("scripts can't pass `approve` to `{id}`: approval is an interactive consent"));
+    }
     None
 }
 

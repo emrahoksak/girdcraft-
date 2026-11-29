@@ -18,6 +18,48 @@ pub const MAX_EQUATION_LAYOUT_BYTES: usize = 128 * 1024;
 /// Why an equation past [`MAX_EQUATION_LAYOUT_BYTES`] has no layout.
 pub const EQUATION_BUDGET_MESSAGE: &str = "This workbook has more equations than are laid out at once; edit this equation to lay it out.";
 
+/// XLSX's sheet-name limit in UTF-16 code units.
+pub const MAX_SHEET_NAME_UNITS: usize = 31;
+
+/// The longest prefix fitting `units`, without splitting a character.
+pub fn sheet_name_prefix(name: &str, units: usize) -> &str {
+    let mut remaining = units;
+    for (index, character) in name.char_indices() {
+        let Some(left) = remaining.checked_sub(character.len_utf16()) else { return &name[..index] };
+        remaining = left;
+    }
+    name
+}
+
+/// A sheet title derived from arbitrary text, dropping forbidden characters.
+pub fn sheet_name_from(text: &str) -> String {
+    let mut remaining = MAX_SHEET_NAME_UNITS;
+    let mut name: String = text
+        .chars()
+        .filter(|c| !matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']'))
+        .take_while(|c| {
+            let Some(left) = remaining.checked_sub(c.len_utf16()) else { return false };
+            remaining = left;
+            true
+        })
+        .collect();
+    if name.starts_with('\'') || name.ends_with('\'') {
+        name = name.trim_matches('\'').to_string();
+    }
+    name
+}
+
+/// Shortens the base as needed to keep the whole generated suffix (such as ` (2)`).
+pub fn sheet_name_with_suffix(base: &str, suffix: &str) -> String {
+    let keep = MAX_SHEET_NAME_UNITS.saturating_sub(suffix.encode_utf16().count());
+    format!("{}{suffix}", sheet_name_prefix(base, keep).trim_end())
+}
+
+/// Case-normalized name for validation and file uniqueness checks.
+pub fn sheet_name_key(name: &str) -> String {
+    name.to_lowercase()
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CalcMode {
     #[default]
@@ -298,6 +340,16 @@ pub struct Workbook {
     /// copy of the workbook (every edit's undo step) doesn't copy it.
     #[serde(default, with = "crate::b64::opt")]
     pub vba_project: Option<Arc<Vec<u8>>>,
+    /// The VBA project's digital signature (`xl/vbaProjectSignature.bin`), carried through like
+    /// [`Workbook::vba_project`]: a save that dropped it would present a signed project as
+    /// unsigned. base64 in JSON. `None` = the project is not signed (or there is no project).
+    #[serde(default, with = "crate::b64::opt")]
+    pub vba_signature: Option<Arc<Vec<u8>>>,
+    /// The VBA project part's own relationships (`xl/_rels/vbaProject.bin.rels`), carried through
+    /// with the project and its signature, which name each other through it. `None` = the project
+    /// part has no relationship part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vba_project_rels: Option<Arc<str>>,
     /// Field separator of the CSV this workbook was read from, so saving it as CSV writes the same
     /// separator back (a `;` file stays a `;` file). `None` = not read from CSV: CSV saves use `,`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -636,6 +688,8 @@ impl Workbook {
             cell_styles: vec![],
             phonetics: vec![],
             vba_project: None,
+            vba_signature: None,
+            vba_project_rels: None,
             csv_delimiter: None,
             macros: crate::macros::Macros::default(),
             macros_read: vec![],
@@ -672,15 +726,14 @@ impl Workbook {
     pub fn next_sheet_name(&self) -> String {
         (1..).map(|n| format!("Sheet{n}")).find(|n| self.sheet_index(n).is_none()).unwrap_or_else(|| "Sheet".into())
     }
-    /// Validates a sheet name like Excel: 1–31 chars, none of `: \ / ? * [ ]`, not starting or
+    /// Validates a sheet name: 1–31 UTF-16 units, none of `: \ / ? * [ ]`, not starting or
     /// ending with `'`, unique (case-insensitive) unless it is `except`'s own name.
     pub fn check_sheet_name(&self, name: &str, except: Option<usize>) -> Result<(), String> {
-        let n = name.chars().count();
-        if n == 0 {
+        if name.is_empty() {
             return Err("A sheet name can't be blank.".into());
         }
-        if n > 31 {
-            return Err("A sheet name can't be longer than 31 characters.".into());
+        if sheet_name_prefix(name, MAX_SHEET_NAME_UNITS).len() < name.len() {
+            return Err("A sheet name can't be longer than 31 characters; most emoji count as two.".into());
         }
         if name.chars().any(|c| matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']')) {
             return Err("A sheet name can't contain any of these characters: : \\ / ? * [ ]".into());
@@ -691,9 +744,11 @@ impl Workbook {
         if name.eq_ignore_ascii_case("History") {
             return Err("\"History\" is a reserved name.".into());
         }
-        if let Some(i) = self.sheet_index(name)
-            && Some(i) != except
-        {
+        let key = sheet_name_key(name);
+        if self.sheets.iter().enumerate().any(|(i, sheet)| {
+            Some(i) != except
+                && if sheet.name.is_ascii() { sheet.name.eq_ignore_ascii_case(&key) } else { sheet_name_key(&sheet.name) == key }
+        }) {
             return Err("That name is already taken. Try a different one.".into());
         }
         Ok(())
@@ -970,7 +1025,7 @@ mod tests {
     #[test]
     fn object_ids_never_overflow_or_repeat() {
         let mut wb = Workbook::new();
-        let image = |id| crate::Image { id, anchor: Default::default(), data: Default::default(), mime: String::new(), alt: String::new() };
+        let image = |id| crate::Image { id, anchor: Default::default(), data: Default::default(), mime: String::new(), alt: String::new(), macro_: String::new() };
         assert_eq!(wb.next_object_id(), 1);
         if let Some(sh) = wb.sheet_mut(0) {
             sh.images.push(image(7));

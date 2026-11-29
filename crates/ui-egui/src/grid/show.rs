@@ -54,6 +54,7 @@ pub fn show(app: &mut SheetApp, ui: &mut egui::Ui) {
         Rect::from_min_max(available.min, pos2(available.right() - bar, available.bottom()))
     };
     let resp = ui.allocate_rect(rect, crate::dialogs::grid_sense(app));
+    app.grid.widget_id = Some(resp.id);
     app.grid.rect = Some(rect);
     let Some(d) = app.session.active() else { return };
     let wb: Arc<Workbook> = d.wb.clone();
@@ -381,9 +382,7 @@ fn show_grid_interactions(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Re
         return;
     }
     if previous_popups.0 != app.grid.filter_menu && previous_popups.0.is_some() {
-        app.grid.filter_checks = None;
-        app.grid.filter_search.clear();
-        app.grid.filter_buttons.clear();
+        app.grid.clear_filter_menu_state();
     }
     update_cursor(app, ui, resp, geo, sh);
     crate::text_box::show(app, ui, geo, sh);

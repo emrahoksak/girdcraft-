@@ -204,8 +204,15 @@ fn write_struct_ref(s: &StructRef, at_shorthand: bool) -> String {
 
 fn number(n: f64) -> String {
     let text = number_to_text(n);
-    // 15 significant digits can round past f64::MAX, which no longer parses.
-    if text.parse::<f64>().is_ok_and(f64::is_finite) {
+    // Short display text is suitable for a formula only if it reparses to the same value, inside
+    // the literal range the lexer accepts: at least 1e308 rounds up past Excel's limit, and below
+    // the smallest normal number it rounds to the zero the lexer refuses.
+    let reads_back = |t: &str| {
+        t.parse::<f64>().is_ok_and(|v| {
+            v == n && v.abs() < 1e308 && (v.abs() >= f64::MIN_POSITIVE || n == 0.0)
+        })
+    };
+    if !n.is_finite() || reads_back(&text) {
         return text;
     }
     let exact = format!("{:E}", n);

@@ -18,6 +18,8 @@ pub const MAX_DEPTH: usize = 256;
 /// limit and still take gigabytes of tree before any semantic check ran. Parts whose big runs
 /// matter (worksheet rows, shared strings) are streamed instead and never hold this tree.
 pub const MAX_XML_NODES: usize = 1_000_000;
+const MAX_ELEMENT_ATTRS: usize = 4096;
+const MAX_XML_ATTRS: usize = 1_000_000;
 
 /// An element: local name (namespace prefix dropped), attributes by local name, children and
 /// its direct text content.
@@ -180,21 +182,36 @@ fn local(name: &[u8]) -> String {
     String::from_utf8_lossy(n).into_owned()
 }
 
-fn start_el(e: &BytesStart<'_>) -> El {
+fn start_el(e: &BytesStart<'_>, retained_attrs: &mut usize) -> Result<El, IoError> {
     let mut el = El { name: local(e.name().as_ref()), ..Default::default() };
-    for a in e.attributes().with_checks(false).flatten() {
+    for (i, attribute) in e.attributes().with_checks(false).enumerate() {
+        if i >= MAX_ELEMENT_ATTRS {
+            return Err(IoError::Xml(format!("an element holds more than {MAX_ELEMENT_ATTRS} attributes")));
+        }
+        let Ok(a) = attribute else { continue };
         let key = a.key.as_ref();
         // Namespace declarations carry no data for us.
         if key == b"xmlns" || key.starts_with(b"xmlns:") {
             continue;
+        }
+        if *retained_attrs >= MAX_XML_ATTRS {
+            return Err(IoError::Xml(format!("the part holds more than {MAX_XML_ATTRS} attributes")));
         }
         let v = match a.normalized_value(XmlVersion::Explicit1_0) {
             Ok(v) => v.into_owned(),
             Err(_) => String::from_utf8_lossy(&a.value).into_owned(),
         };
         el.attrs.push((local(key), v));
+        *retained_attrs += 1;
     }
-    el
+    Ok(el)
+}
+
+/// Counts owned elements and attributes currently held in a parsed tree.
+#[derive(Clone, Copy, Default)]
+struct RetainedXml {
+    nodes: usize,
+    attrs: usize,
 }
 
 fn named_entity(name: &str) -> Option<char> {
@@ -226,9 +243,10 @@ pub fn first_start(xml: &[u8], local_name: &str) -> Option<El> {
         cfg.allow_dangling_amp = true;
     }
     let mut buf = Vec::new();
+    let mut attrs = 0;
     loop {
         match reader.read_event_into(&mut buf).ok()? {
-            Event::Start(e) | Event::Empty(e) if local(e.name().as_ref()) == local_name => return Some(start_el(&e)),
+            Event::Start(e) | Event::Empty(e) if local(e.name().as_ref()) == local_name => return start_el(&e, &mut attrs).ok(),
             Event::Eof => return None,
             _ => {}
         }
@@ -254,12 +272,9 @@ pub fn parse_streaming(xml: &[u8], split: &[&str], cb: &mut dyn FnMut(El) -> Res
     let mut stack: Vec<El> = Vec::new();
     let mut root: Option<El> = None;
     let mut buf = Vec::new();
-    // Elements kept in the tree so far, so a pathological part that passes the byte limits can
-    // still be refused before the tree itself outgrows memory. Elements inside a `split` element
-    // are handed out with it and do not stay in the tree, so a streamed worksheet or shared-string
-    // table of any size passes: `kept_at_start` remembers the count when each open element began.
-    let mut kept = 0usize;
-    let mut kept_at_start: Vec<usize> = Vec::new();
+    // Release both counts when a streamed element and its children leave this tree.
+    let mut kept = RetainedXml::default();
+    let mut kept_at_start = Vec::new();
     // Attach a finished element to its parent (or emit it / make it the root).
     fn finish(
         stack: &mut [El],
@@ -267,8 +282,8 @@ pub fn parse_streaming(xml: &[u8], split: &[&str], cb: &mut dyn FnMut(El) -> Res
         el: El,
         split: &[&str],
         cb: &mut dyn FnMut(El) -> Result<(), IoError>,
-        kept: &mut usize,
-        kept_at_start: Option<usize>,
+        kept: &mut RetainedXml,
+        kept_at_start: Option<RetainedXml>,
     ) -> Result<(), IoError> {
         let shallow = stack.len() <= 2;
         match stack.last_mut() {
@@ -280,8 +295,8 @@ pub fn parse_streaming(xml: &[u8], split: &[&str], cb: &mut dyn FnMut(El) -> Res
                         *kept = k;
                     }
                 } else {
-                    *kept = kept.saturating_add(1);
-                    if *kept > MAX_XML_NODES {
+                    kept.nodes += 1;
+                    if kept.nodes > MAX_XML_NODES {
                         return Err(IoError::Xml(format!("the part holds more than {MAX_XML_NODES} elements")));
                     }
                     parent.children.push(el);
@@ -302,12 +317,13 @@ pub fn parse_streaming(xml: &[u8], split: &[&str], cb: &mut dyn FnMut(El) -> Res
                 if stack.len() >= MAX_DEPTH {
                     return Err(IoError::Xml("XML nested too deeply".into()));
                 }
-                stack.push(start_el(&e));
                 kept_at_start.push(kept);
+                stack.push(start_el(&e, &mut kept.attrs)?);
             }
             Event::Empty(e) => {
-                let el = start_el(&e);
-                finish(&mut stack, &mut root, el, split, cb, &mut kept, None)?;
+                let before = kept;
+                let el = start_el(&e, &mut kept.attrs)?;
+                finish(&mut stack, &mut root, el, split, cb, &mut kept, Some(before))?;
             }
             Event::End(_) => {
                 if let Some(el) = stack.pop() {

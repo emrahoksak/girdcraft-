@@ -12,6 +12,7 @@ struct Agg {
     product: f64,
     min: f64,
     max: f64,
+    error: Option<gridcraft_core::CellError>,
 }
 
 impl Agg {
@@ -20,23 +21,34 @@ impl Agg {
             return;
         }
         self.count += 1;
-        if let Value::Number(n) = v {
-            if self.nums == 0 {
-                self.min = *n;
-                self.max = *n;
-                self.product = 1.0;
+        match v {
+            Value::Number(n) => {
+                if self.nums == 0 {
+                    self.min = *n;
+                    self.max = *n;
+                    self.product = 1.0;
+                }
+                self.nums += 1;
+                self.sum += n;
+                self.product *= n;
+                self.min = self.min.min(*n);
+                self.max = self.max.max(*n);
             }
-            self.nums += 1;
-            self.sum += n;
-            self.product *= n;
-            self.min = self.min.min(*n);
-            self.max = self.max.max(*n);
+            Value::Error(e) if self.error.is_none() => self.error = Some(*e),
+            _ => {}
         }
     }
     fn result(&self, func: &str) -> Value {
+        if func == "count" {
+            return Value::number(self.count as f64);
+        }
+        if matches!(func, "countNums" | "countnums") {
+            return Value::number(self.nums as f64);
+        }
+        if let Some(e) = self.error {
+            return Value::Error(e);
+        }
         match func {
-            "count" => Value::number(self.count as f64),
-            "countNums" | "countnums" => Value::number(self.nums as f64),
             "average" => {
                 if self.nums == 0 {
                     Value::Error(gridcraft_core::CellError::Div0)
@@ -52,11 +64,15 @@ impl Agg {
     }
 }
 
-/// A row/column key: a position or a label (matched case-insensitively).
+/// A row/column key: a position, or a label matched case-insensitively and by its value — two
+/// numbers stay two groups however their formats display them (#3927).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Key {
     Pos(u32),
     Label(String),
+    /// The label number's exact bits: numeric labels group by value, not by display text.
+    Num(u64),
+    Bool(bool),
 }
 
 const MAX_CONSOLIDATE_CELLS: u64 = 5_000_000;
@@ -112,10 +128,11 @@ pub(super) fn consolidate(s: &mut Session, p: &Json) -> Result<Json> {
     let mut col_keys: Vec<Key> = Vec::new();
     let mut row_index: HashMap<Key, usize> = HashMap::new();
     let mut col_index: HashMap<Key, usize> = HashMap::new();
-    let mut row_label: HashMap<Key, String> = HashMap::new();
-    let mut col_label: HashMap<Key, String> = HashMap::new();
+    let mut row_label: HashMap<Key, Value> = HashMap::new();
+    let mut col_label: HashMap<Key, Value> = HashMap::new();
     let mut aggs: HashMap<(usize, usize), Agg> = HashMap::new();
     let mut total: u64 = 0;
+    let mut sources_on_destination = Vec::new();
     let index_of = |keys: &mut Vec<Key>, index: &mut HashMap<Key, usize>, k: Key| -> usize {
         *index.entry(k).or_insert_with_key(|k| {
             keys.push(k.clone());
@@ -124,6 +141,9 @@ pub(super) fn consolidate(s: &mut Session, p: &Json) -> Result<Json> {
     };
     for t in &srcs {
         let (si, r) = parse_range(&d.wb, t, CMD)?;
+        if si == dsi {
+            sources_on_destination.push(r);
+        }
         total = total.saturating_add(r.count());
         if total > MAX_CONSOLIDATE_CELLS {
             return Err(bad(CMD, "the sources are too large"));
@@ -134,16 +154,31 @@ pub(super) fn consolidate(s: &mut Session, p: &Json) -> Result<Json> {
         if r0 > r.end.row || c0 > r.end.col {
             continue;
         }
-        let label = |c: CellRef| crate::display::cell_text(&d.wb, sh, c).trim().to_string();
+        // A label keys by its value, as Excel's Consolidate does: a numeric label is written back
+        // as a number, not as its display text, and 1.1 with format "0" stays apart from 1.4
+        // (#3927). Text keys match case-insensitively; a cell that holds nothing is no label,
+        // while whitespace-only text is (#3928) and error values label their own group as they
+        // display.
+        let label = |c: CellRef| -> Option<(Key, Value)> {
+            match sh.value(c).scalar() {
+                Value::Number(n) if n.is_finite() => Some((Key::Num(n.to_bits()), Value::number(n))),
+                Value::Bool(b) => Some((Key::Bool(b), Value::Bool(b))),
+                Value::Text(text) => {
+                    let trimmed = text.trim();
+                    (!trimmed.is_empty()).then(|| (Key::Label(trimmed.to_lowercase()), Value::text(trimmed)))
+                }
+                value @ Value::Error(_) => {
+                    let l = crate::display::cell_text(&d.wb, sh, c);
+                    (!l.trim().is_empty()).then(|| (Key::Label(l.to_lowercase()), value.clone()))
+                }
+                _ => None,
+            }
+        };
         // Column keys of this source.
         let mut cols: Vec<(u32, usize)> = Vec::new();
         for col in c0..=r.end.col {
             let k = if top {
-                let l = label(CellRef::new(r.start.row, col));
-                if l.is_empty() {
-                    continue;
-                }
-                let k = Key::Label(l.to_lowercase());
+                let Some((k, l)) = label(CellRef::new(r.start.row, col)) else { continue };
                 col_label.entry(k.clone()).or_insert(l);
                 k
             } else {
@@ -153,11 +188,7 @@ pub(super) fn consolidate(s: &mut Session, p: &Json) -> Result<Json> {
         }
         for row in r0..=r.end.row {
             let k = if left {
-                let l = label(CellRef::new(row, r.start.col));
-                if l.is_empty() {
-                    continue;
-                }
-                let k = Key::Label(l.to_lowercase());
+                let Some((k, l)) = label(CellRef::new(row, r.start.col)) else { continue };
                 row_label.entry(k.clone()).or_insert(l);
                 k
             } else {
@@ -175,18 +206,27 @@ pub(super) fn consolidate(s: &mut Session, p: &Json) -> Result<Json> {
     {
         return Err(EngineError::Other("The consolidated data doesn't fit below and right of the destination.".into()));
     }
-    if output_cells(row_keys.len(), col_keys.len(), top, left) > MAX_CONSOLIDATE_CELLS {
+    let size = output_cells(row_keys.len(), col_keys.len(), top, left);
+    if size > MAX_CONSOLIDATE_CELLS {
         return Err(bad(CMD, "the consolidated table would be too large"));
+    }
+    let end = CellRef::new(
+        (out_r0 + row_keys.len() as u32).saturating_sub(1).max(dest.row),
+        (out_c0 + col_keys.len() as u32).saturating_sub(1).max(dest.col),
+    );
+    let output = RangeRef::new(dest, end);
+    if size != 0 && sources_on_destination.iter().any(|source| source.intersects(&output)) {
+        return Err(EngineError::Other("A source reference overlaps the destination area.".into()));
     }
     let mut cells: Vec<(CellRef, Value)> = Vec::new();
     if top {
         for (ci, k) in col_keys.iter().enumerate() {
-            cells.push((CellRef::new(dest.row, out_c0 + ci as u32), Value::text(col_label.get(k).cloned().unwrap_or_default())));
+            cells.push((CellRef::new(dest.row, out_c0 + ci as u32), col_label.get(k).cloned().unwrap_or_default()));
         }
     }
     if left {
         for (ri, k) in row_keys.iter().enumerate() {
-            cells.push((CellRef::new(out_r0 + ri as u32, dest.col), Value::text(row_label.get(k).cloned().unwrap_or_default())));
+            cells.push((CellRef::new(out_r0 + ri as u32, dest.col), row_label.get(k).cloned().unwrap_or_default()));
         }
     }
     for ri in 0..row_keys.len() {
@@ -195,10 +235,6 @@ pub(super) fn consolidate(s: &mut Session, p: &Json) -> Result<Json> {
             cells.push((CellRef::new(out_r0 + ri as u32, out_c0 + ci as u32), v));
         }
     }
-    let end = CellRef::new(
-        (out_r0 + row_keys.len() as u32).saturating_sub(1).max(dest.row),
-        (out_c0 + col_keys.len() as u32).saturating_sub(1).max(dest.col),
-    );
     edit(s, |cx| {
         for (c, v) in cells {
             let sh = cx.sheet_mut(dsi)?;
@@ -212,5 +248,5 @@ pub(super) fn consolidate(s: &mut Session, p: &Json) -> Result<Json> {
         }
         Ok(())
     })?;
-    Ok(json!({"range": RangeRef::new(dest, end).a1(), "rows": row_keys.len(), "columns": col_keys.len()}))
+    Ok(json!({"range": output.a1(), "rows": row_keys.len(), "columns": col_keys.len()}))
 }

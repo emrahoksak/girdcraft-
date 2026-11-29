@@ -279,6 +279,25 @@ fn filter_visibility_changes(
         .collect()
 }
 
+/// Removes a legacy slicer criterion only while it still matches the slicer's scope and selection.
+pub(crate) fn clear_matching_autofilter_column(wb: &mut Workbook, sheet: usize, range: RangeRef, col: u32, expected: &FilterCriterion) {
+    let Some(sh) = wb.sheet(sheet) else { return };
+    let Some(af) = sh.autofilter.as_ref().filter(|af| af.range == range) else { return };
+    if !af.criteria.iter().any(|(offset, criterion)| *offset == col && criterion == expected) {
+        return;
+    }
+    let mut criteria = af.criteria.clone();
+    criteria.retain(|(offset, criterion)| *offset != col || criterion != expected);
+    let changes = filter_visibility_changes(wb, sh, None, range, &af.criteria, &criteria);
+    let Some(sh) = wb.sheet_mut(sheet) else { return };
+    if let Some(af) = &mut sh.autofilter {
+        af.criteria = criteria;
+    }
+    for (row, hidden) in changes {
+        sh.rows.entry(row).or_default().hidden = hidden;
+    }
+}
+
 fn overlapping_filters(sh: &Sheet, table: Option<usize>, range: RangeRef) -> Vec<PreparedFilter<'_>> {
     sh.autofilter
         .iter()

@@ -5,7 +5,7 @@ use gridcraft_model::{Cell, Formula, StyleId};
 use serde_json::{Value as Json, json};
 
 use super::{
-    CommandSpec, EngineError, Result, bad, bool_param, can_redo, can_undo, cell_param, cell_param_on, cmd, edit, f64_param, has_clipboard, has_doc,
+    CommandSpec, EngineError, Result, bad, bool_param, can_redo, can_undo, cell_param, cell_param_on, cmd, edit, f64_param, has_doc,
     locked_cell_error, ok, split_sheet, str_param, target_range, target_ranges, target_sheet, u32_param,
 };
 use crate::selection::{current_region, jump};
@@ -106,8 +106,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Paste Special…",
                 ["Home", "Clipboard"],
                 Some("Ctrl+Alt+V"),
-                "{what: all|formulas|values|formats|comments|validation|allExceptBorders|columnWidths|formulasAndNumberFormats|valuesAndNumberFormats, operation?: none|add|subtract|multiply|divide, skipBlanks?, transpose?, link?}",
-                has_clipboard,
+                "{what: all|formulas|values|formats|comments|validation|allExceptBorders|columnWidths|formulasAndNumberFormats|valuesAndNumberFormats, operation?: none|add|subtract|multiply|divide, skipBlanks?, transpose?, link?, text?: \"tab-separated text from the system clipboard, as edit.paste takes (used when nothing was copied here; from another application the paste is values only)\"}",
+                // Not has_clipboard: content copied in another app or window pastes from the
+                // system clipboard's text, which the host passes like plain paste takes it (#4581).
+                has_doc,
                 paste_special
             )
         },
@@ -239,14 +241,37 @@ fn redo(s: &mut Session, p: &Json) -> Result<Json> {
 
 // ---------------------------------------------------------------- clear
 
-/// The rows of `range` an applied filter hides (rows hidden by hand are not among them).
-fn filtered_rows(sh: &gridcraft_model::Sheet, range: RangeRef) -> std::collections::BTreeSet<u32> {
+/// Hidden rows inside an active filter's span. The model shares one visibility flag between manual and filtered rows.
+pub(super) fn filtered_rows(sh: &gridcraft_model::Sheet, range: RangeRef) -> std::collections::BTreeSet<u32> {
     let spans = sh.filter_row_spans();
     if spans.is_empty() {
         return Default::default();
     }
     let filtered = |row: u32| spans.iter().any(|&(first, last)| row >= first && row <= last);
     sh.rows.range(range.start.row..=range.end.row).filter(|(r, info)| info.hidden && filtered(**r)).map(|(r, _)| *r).collect()
+}
+
+/// Whether the clear of `ranges` reaches every cell of `target`: rows an applied filter hides
+/// are not cleared, so they leave their cells uncovered.
+fn clear_covers(sh: &gridcraft_model::Sheet, ranges: &[RangeRef], target: RangeRef) -> bool {
+    let skips: Vec<_> = ranges.iter().map(|r| filtered_rows(sh, *r)).collect();
+    (target.start.row..=target.end.row).all(|row| {
+        let mut spans: Vec<(u32, u32)> = ranges
+            .iter()
+            .zip(&skips)
+            .filter(|(r, skip)| r.start.row <= row && row <= r.end.row && !skip.contains(&row))
+            .map(|(r, _)| (r.start.col, r.end.col))
+            .collect();
+        spans.sort_unstable();
+        let mut next = target.start.col;
+        for (lo, hi) in spans {
+            if lo > next {
+                break;
+            }
+            next = next.max(hi.saturating_add(1));
+        }
+        next > target.end.col
+    })
 }
 
 /// The Clear commands (Delete is Clear Contents). As in Excel, the rows an applied filter hides
@@ -285,6 +310,21 @@ fn clear(s: &mut Session, p: &Json, what: &str) -> Result<Json> {
                         return Err(EngineError::Other(m));
                     }
                 }
+            }
+        }
+    }
+    // Clearing a multi-cell legacy array's formula cell removes the whole array, so the cleared
+    // range must hold all of it (#3894). The commit can't tell this apart from clearing every
+    // cell: only the formula cell is stored either way.
+    if matches!(what, "all" | "contents") {
+        let d = s.doc()?;
+        if let Some(sh) = d.wb.sheet(sheet) {
+            let partial = sh.spill_ranges.keys().any(|&anchor| {
+                let cleared_anchor = ranges.iter().any(|r| r.contains(anchor) && !filtered_rows(sh, *r).contains(&anchor.row));
+                cleared_anchor && super::legacy_array_at(sh, anchor).is_some_and(|a| !clear_covers(sh, &ranges, a))
+            });
+            if partial {
+                return Err(EngineError::Other(super::PART_OF_ARRAY.into()));
             }
         }
     }

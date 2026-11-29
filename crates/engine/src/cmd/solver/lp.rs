@@ -220,9 +220,31 @@ fn phase_one(tableau: &mut Tableau, normalized: &[(Vec<f64>, Sense, f64)], budge
     if matches!(simplex(&mut tableau.rows, &mut tableau.basis, &mut objective, &all, budget), Step::Limit) {
         return Err(Outcome::Limit);
     }
-    let scale = normalized.iter().map(|row| row.2.abs()).fold(1.0f64, f64::max);
-    if -objective.get(tableau.width).copied().unwrap_or(0.0) > 1e-7 * scale {
-        return Err(Outcome::Infeasible);
+    if -objective.get(tableau.width).copied().unwrap_or(0.0) > EPS {
+        let mut y = vec![0.0; tableau.decision_cols];
+        for (i, row) in tableau.rows.iter().enumerate() {
+            if let Some(&basic) = tableau.basis.get(i)
+                && basic < tableau.decision_cols
+                && let Some(slot) = y.get_mut(basic)
+            {
+                *slot = row.get(tableau.width).copied().unwrap_or(0.0);
+            }
+        }
+        // Check each row against its own scale so an unrelated large RHS cannot mask a violation.
+        let infeasible = y.iter().any(|&v| v < -EPS)
+            || normalized.iter().any(|(coeffs, sense, rhs)| {
+                let lhs: f64 = coeffs.iter().zip(&y).map(|(a, v)| a * v).sum();
+                let terms: f64 = coeffs.iter().zip(&y).map(|(a, v)| (a * v).abs()).sum();
+                let viol = match sense {
+                    Sense::Le => lhs - rhs,
+                    Sense::Ge => rhs - lhs,
+                    Sense::Eq => (lhs - rhs).abs(),
+                };
+                viol > 1e-10 * (1.0 + rhs.abs() + terms)
+            });
+        if infeasible {
+            return Err(Outcome::Infeasible);
+        }
     }
     for i in 0..tableau.rows.len() {
         if tableau.basis.get(i).is_none_or(|basic| *basic < tableau.decision_cols + tableau.slack_cols) {
@@ -243,12 +265,18 @@ fn phase_one(tableau: &mut Tableau, normalized: &[(Vec<f64>, Sense, f64)], budge
 }
 
 /// Depth-first branch and bound over a relaxation solver; returns the best integer point.
+/// `fixed` is the part of every relaxation's value that no branch can change (the objective's
+/// constant and the terms of variables fixed at the root). The numerical pruning tolerance is
+/// measured from whichever of the value and its non-fixed part is smaller, so a large term that
+/// cancels out of the objective — a constant, or a coefficient whose variable every relaxation
+/// happens to set the same way — cannot prune a better integer point.
 pub(super) fn branch_and_bound(
     lo: &[f64],
     hi: &[f64],
     integer: &[bool],
     max_nodes: usize,
     gap: f64,
+    fixed: f64,
     relax: &mut dyn FnMut(&[f64], &[f64]) -> Outcome,
 ) -> (Outcome, usize) {
     let mut stack: Vec<(Vec<f64>, Vec<f64>)> = vec![(lo.to_vec(), hi.to_vec())];
@@ -277,7 +305,7 @@ pub(super) fn branch_and_bound(
             limited = true;
         }
         if let Some((_, b)) = &best
-            && obj >= b - gap * b.abs().max(1e-12) - 1e-9 * (1.0 + b.abs())
+            && obj >= b - gap * b.abs().max(1e-12) - 1e-9 * (1.0 + b.abs().min((b - fixed).abs()))
         {
             continue;
         }
@@ -501,10 +529,11 @@ pub(super) fn linear_program(goal: Goal, cf: &[f64], f_const: f64, lin: &[(Vec<f
 }
 
 /// The linear program Simplex LP solves: the model linearised at `x0`, its objective
-/// coefficients, the costs and rows for the goal, and the work limit for its size.
+/// coefficients, the costs, constant offset, and rows for the goal, and the work limit for its size.
 pub(super) struct SimplexProgram {
     pub(super) cf: Vec<f64>,
     pub(super) c: Vec<f64>,
+    pub(super) obj_offset: f64,
     pub(super) rows: Vec<LpRow>,
     pub(super) work: u64,
 }
@@ -516,8 +545,13 @@ pub(super) struct SimplexProgram {
 pub(super) fn simplex_program(ev: &mut Evaluator, goal: Goal, x0: &[f64]) -> std::result::Result<SimplexProgram, &'static str> {
     let ((cf, f_const), lin) = linearize(ev, x0)?;
     let (c, rows) = linear_program(goal, &cf, f_const, &lin, &ev.rows);
+    let obj_offset = match goal {
+        Goal::Max => -f_const,
+        Goal::Min => f_const,
+        Goal::Value(_) => 0.0,
+    };
     let size = (rows.len() as u64 + 2 * x0.len() as u64 + 1) * (4 * x0.len() as u64 + 2 * rows.len() as u64 + 1);
-    Ok(SimplexProgram { cf, c, rows, work: LP_WORK.max(size) })
+    Ok(SimplexProgram { cf, c, obj_offset, rows, work: LP_WORK.max(size) })
 }
 
 /// Linearises the model at `x0` (n + 1 evaluations) and checks it at one more point. Returns the
@@ -552,7 +586,10 @@ pub(super) fn linearize(ev: &mut Evaluator, x0: &[f64]) -> std::result::Result<L
     let xt: Vec<f64> =
         x0.iter().enumerate().map(|(j, v)| v + if j % 2 == 0 { 1.7 + 0.3 * (j % 5) as f64 } else { -0.6 - 0.2 * (j % 3) as f64 }).collect();
     let pt = ev.eval(&xt).ok_or("budget")?;
-    let close = |actual: f64, pred: f64, terms: f64| actual.is_finite() && (actual - pred).abs() <= 1e-6 * (1.0 + actual.abs() + terms);
+    // The slack is relative to the terms that change with the variables. The value as a whole
+    // (a constant can make it large) only adds room for the rounding of that constant: scaled by
+    // the value, a quadratic objective plus 10,000,000 passed as linear (#3857).
+    let close = |actual: f64, pred: f64, terms: f64| actual.is_finite() && (actual - pred).abs() <= 1e-6 * (1.0 + terms) + 1e-12 * actual.abs();
     let terms = |a: &[f64]| a.iter().zip(&xt).map(|(p, q)| (p * q).abs()).sum::<f64>();
     if !close(pt.f, f_const + dot(&cf, &xt), terms(&cf)) {
         return Err("nonlinear");

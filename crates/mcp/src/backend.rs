@@ -79,9 +79,41 @@ impl Remote {
         Err(last)
     }
 
-    /// The handshake every connection starts with: the app closes one that doesn't send the token first.
+    /// The handshake every connection starts with. A server that speaks the challenge sends a
+    /// nonce first: the client answers with the token's MAC, so the token itself never goes on the
+    /// wire, and trusts the reply only when it carries the server's MAC over the same nonce
+    /// (#4573). An older server gets the token first, as before.
     fn authenticate(conn: &mut (BufReader<TcpStream>, TcpStream), token: &str) -> std::io::Result<()> {
         let (reader, writer) = conn;
+        let mut first = String::new();
+        let n = std::io::Read::take(&mut *reader, 64 * 1024).read_line(&mut first)?;
+        let challenge = (n > 0)
+            .then(|| serde_json::from_str::<Value>(first.trim()).ok())
+            .flatten()
+            .filter(|v| v.get("method").and_then(Value::as_str) == Some(crate::control_auth::CHALLENGE_METHOD));
+        if let Some(c) = challenge {
+            let nonce = c.get("params").and_then(|p| p.get("nonce")).and_then(Value::as_str).unwrap_or("");
+            writer.write_all(crate::control_auth::proof_line(0, token, nonce).as_bytes())?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+            let mut reply = String::new();
+            let n = std::io::Read::take(reader, 64 * 1024).read_line(&mut reply)?;
+            let parsed = (n > 0).then(|| serde_json::from_str::<Value>(reply.trim()).ok()).flatten();
+            let ok = parsed.as_ref().and_then(|v| v.get("ok").and_then(Value::as_bool)) == Some(true);
+            let proof_ok = parsed
+                .as_ref()
+                .and_then(|v| v.get("result").and_then(|r| r.get("proof")).and_then(Value::as_str))
+                .is_some_and(|p| {
+                    crate::control_auth::constant_time_eq(p.as_bytes(), crate::control_auth::token_mac(token, format!("{nonce}server").as_bytes()).as_bytes())
+                });
+            if ok && proof_ok {
+                return Ok(());
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "the app refused the control token (is GRIDCRAFT_CONTROL_TOKEN or the app's token file for this port out of date?)",
+            ));
+        }
         writer.write_all(crate::control_auth::auth_line(0, token).as_bytes())?;
         writer.write_all(b"\n")?;
         writer.flush()?;

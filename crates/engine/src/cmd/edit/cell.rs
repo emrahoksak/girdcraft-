@@ -145,12 +145,23 @@ pub(super) fn cell_set(s: &mut Session, p: &Json) -> Result<Json> {
         return Err(EngineError::Other(m));
     }
     let active_sheet = s.doc()?.wb.active_sheet();
+    let unlocked_ranges = s.doc()?.unlocked_ranges.clone();
     edit(s, |cx| {
         if array {
             // Legacy Ctrl+Shift+Enter array formula over the selection, when the selection holds
             // the cell; a cell elsewhere (or on another sheet) gets a one-cell array.
             let selected = cx.sel.current();
             let range = if sheet == active_sheet && selected.contains(at) { selected } else { RangeRef::cell(at) };
+            // Every cell of the array takes a value, so each member must be unlocked, not just the
+            // anchor the anchor-only check above saw.
+            if let Some(sh) = cx.wb.sheet(sheet)
+                && sh.is_protected()
+                && let Some(m) = range
+                    .iter()
+                    .find_map(|c| (cx.wb.styles.get(sh.style_id(c)).protection.locked).then(|| locked_cell_error(sh, c, &unlocked_ranges)).flatten())
+            {
+                return Err(EngineError::Other(m));
+            }
             let mut cell = input_to_cell(&input, sheet, range.start, &mut cx.wb)?.unwrap_or_default();
             // Excel forms no array from a constant: every cell of the selection takes the value.
             if cell.formula.is_none() && !range.is_single() {
@@ -288,6 +299,9 @@ pub(super) fn range_set_values(s: &mut Session, p: &Json) -> Result<Json> {
                 Some(a) => a.iter().collect(),
                 None => vec![row],
             };
+            if let (Some(first), Some(last)) = (start.offset(ri as i64, 0), start.offset(ri as i64, cols.len() as i64 - 1)) {
+                cx.written.push((sheet, RangeRef::new(first, last)));
+            }
             for (ci, v) in cols.iter().enumerate() {
                 let Some(at) = start.offset(ri as i64, ci as i64) else { continue };
                 let input = json_to_input(v);
@@ -375,7 +389,8 @@ pub(super) fn range_fill(s: &mut Session, p: &Json) -> Result<Json> {
         // the cell's style, so the input is parsed once per style.
         let mut by_style: std::collections::HashMap<StyleId, Option<Cell>> = std::collections::HashMap::new();
         for r in &ranges {
-            if r.count() > 2_000_000 {
+            // The fill's data-validation check (`check_fill_validation`) gives up at the same bound.
+            if r.count() > crate::cmd::data::MAX_FILL_AREA {
                 return Err(bad("range.fill", "range too large"));
             }
             let skip = cx.wb.sheet(sheet).map(|sh| super::filtered_rows(sh, *r)).unwrap_or_default();

@@ -28,9 +28,11 @@ use gridcraft_core::{CellRef, RangeRef, Value};
 use gridcraft_model::{Cell, DefinedName, Sheet, Workbook};
 use serde_json::{Value as Json, json};
 
-use super::check_arrays;
 use super::whatif::Trial;
-use super::{CommandSpec, Ctx, DocState, EngineError, Result, Session, bad, bool_param, cmd, edit, f64_param, has_doc, str_param};
+use super::{
+    CommandSpec, Ctx, DocState, EngineError, Result, Session, SpillReplacement, bad, bool_param, check_arrays, check_spill_targets, cmd, edit,
+    f64_param, has_doc, str_param,
+};
 use gridcraft_core::split_sheet;
 
 mod evolutionary;
@@ -153,9 +155,14 @@ fn optimise(ev: &mut Evaluator, m: &Model, goal: Goal, x0: &[f64], bounds: Bound
                     Outcome::Infeasible
                 }
                 Err(_) => Outcome::Limit,
-                Ok(SimplexProgram { c, rows, mut work, .. }) => {
-                    let mut relax = |l: &[f64], h: &[f64]| solve_lp(&c, &rows, l, h, &mut work);
-                    if any_int { branch_and_bound(lo, hi, integer, MAX_NODES_LP, gap, &mut relax).0 } else { relax(lo, hi) }
+                Ok(SimplexProgram { c, obj_offset, rows, mut work, .. }) => {
+                    let mut relax = |l: &[f64], h: &[f64]| match solve_lp(&c, &rows, l, h, &mut work) {
+                        Outcome::Solved(x, val, converged) => Outcome::Solved(x, val + obj_offset, converged),
+                        other => other,
+                    };
+                    // The constant and the root-fixed variables' terms, which no branch changes.
+                    let fixed = obj_offset + c.iter().zip(lo.iter().zip(hi)).filter(|(_, (l, h))| l == h).map(|(c, (l, _))| c * l).sum::<f64>();
+                    if any_int { branch_and_bound(lo, hi, integer, MAX_NODES_LP, gap, fixed, &mut relax).0 } else { relax(lo, hi) }
                 }
             },
             Method::Grg => {
@@ -165,7 +172,7 @@ fn optimise(ev: &mut Evaluator, m: &Model, goal: Goal, x0: &[f64], bounds: Bound
                         project(&mut start, l, h);
                         nlp(ev, &start, l, h, goal)
                     };
-                    branch_and_bound(lo, hi, integer, MAX_NODES_NLP, gap, &mut relax).0
+                    branch_and_bound(lo, hi, integer, MAX_NODES_NLP, gap, 0.0, &mut relax).0
                 } else {
                     nlp(ev, x0, lo, hi, goal)
                 }
@@ -178,6 +185,56 @@ fn optimise(ev: &mut Evaluator, m: &Model, goal: Goal, x0: &[f64], bounds: Bound
         }
     };
     Solve { outcome, not_linear, evo_end }
+}
+
+/// Rounds `x` to each variable cell's displayed precision when enabled and verifies that the
+/// committed values still satisfy every bound, integrality and general constraint.
+///
+/// A point rounding leaves alone keeps the method's own verdict. A rounded point is checked with
+/// an absolute tolerance (Constraint Precision, plus floating-point noise in proportion to the
+/// bound): one relative to the bound grows to a whole displayed step at large values (1 at a
+/// million) and would accept the very violations rounding causes.
+fn verify_displayed_solution(wb: &Workbook, sheet: usize, ev: &mut Evaluator, prob: &problem::Problem, x: Vec<f64>) -> Option<Vec<f64>> {
+    if !wb.calc.precision_as_displayed {
+        return Some(x);
+    }
+    let mut prec = gridcraft_calc::DisplayedPrecision::new();
+    let rounded: Vec<f64> = ev.vars.iter().zip(&x).map(|(c, v)| prec.round(wb, sheet, *c, *v)).collect();
+    if rounded.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    if rounded.iter().zip(&x).all(|(r, v)| r.to_bits() == v.to_bits()) {
+        return Some(x);
+    }
+    let tol = |b: f64| PRECISION + 1e-12 * b.abs();
+    for ((&v, &lo), &hi) in rounded.iter().zip(&prob.lo).zip(&prob.hi) {
+        if v < lo - tol(lo) || v > hi + tol(hi) {
+            return None;
+        }
+    }
+    for (&v, &is_int) in rounded.iter().zip(&prob.integer) {
+        if is_int && (v - v.round()).abs() > tol(v) {
+            return None;
+        }
+    }
+    if !prob.rows.is_empty() {
+        ev.budget = ev.budget.saturating_add(1);
+        let p = ev.eval(&rounded)?;
+        if !p.f.is_finite() || p.g.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        for (g, r) in p.g.iter().zip(&prob.rows) {
+            let viol = match r.sense {
+                lp::Sense::Le => *g,
+                lp::Sense::Ge => -*g,
+                lp::Sense::Eq => g.abs(),
+            };
+            if viol > tol(r.rhs_const) {
+                return None;
+            }
+        }
+    }
+    Some(rounded)
 }
 
 // ---------------------------------------------------------------- command
@@ -203,6 +260,8 @@ fn run(s: &mut Session, p: &Json) -> Result<Json> {
         return Ok(json!({"model": model}));
     }
     let model = parse_model(s, &params)?;
+    let sh = d.wb.sheet(model.sheet).ok_or(EngineError::NoDocument)?;
+    model.check_trial_variables(sh)?;
     let (budget, gap) = (model.max_evals, model.gap);
     let keep = bool_param(&params, "keep").unwrap_or(true);
     let save = bool_param(&params, "saveModel").unwrap_or(true);
@@ -216,8 +275,6 @@ fn run(s: &mut Session, p: &Json) -> Result<Json> {
     {
         return Err(EngineError::Other(why.into()));
     }
-    let d = s.doc()?;
-    let sh = d.wb.sheet(model.sheet).ok_or(EngineError::NoDocument)?;
     let x0: Vec<f64> = model.vars.iter().map(|c| as_num(&sh.value(*c))).map(|v| if v.is_finite() { v } else { 0.0 }).collect();
     let mut ev = Evaluator {
         trial: Trial::new(d),
@@ -237,7 +294,16 @@ fn run(s: &mut Session, p: &Json) -> Result<Json> {
     }
     let Solve { outcome, not_linear, evo_end } =
         optimise(&mut ev, &model, model.goal, &x0, Bounds { lo: &prob.lo, hi: &prob.hi, integer: &prob.integer }, gap);
-    let (status, message, solution) = match outcome {
+    // Precision as displayed: the trials saw their inputs rounded, so the committed values — the
+    // rounded ones — must satisfy the model too; a point rounding breaks is not a solution.
+    let outcome = match outcome {
+        Outcome::Solved(x, obj, converged) if !not_linear => match verify_displayed_solution(&d.wb, model.sheet, &mut ev, &prob, x) {
+            Some(x) => Outcome::Solved(x, obj, converged),
+            None => Outcome::Infeasible,
+        },
+        other => other,
+    };
+    let (mut status, mut message, mut solution) = match outcome {
         _ if not_linear => ("notLinear", "The model isn't linear in the variable cells, so Simplex LP can't solve it. Try GRG Nonlinear.", None),
         Outcome::Solved(x, _, true) if model.method == Method::Evolutionary => match evo_end {
             Some(EvoEnd::Stalled) => {
@@ -263,10 +329,19 @@ fn run(s: &mut Session, p: &Json) -> Result<Json> {
     };
     let evaluations = ev.evals;
     // The objective's value at the solution.
-    let objective = solution.as_ref().and_then(|x| {
+    let mut objective = solution.as_ref().and_then(|x| {
         ev.budget = ev.budget.saturating_add(1);
         ev.eval(x).map(|p| p.f)
     });
+    if status == "optimal"
+        && let Goal::Value(target) = model.goal
+        && !objective.is_some_and(|actual| (actual - target).abs() <= PRECISION * target.abs().max(1.0))
+    {
+        status = "infeasible";
+        message = "Solver could not reach the requested objective value within tolerance.";
+        solution = None;
+        objective = None;
+    }
     let mut values = serde_json::Map::new();
     if let Some(x) = &solution {
         for (c, v) in model.vars.iter().zip(x) {
@@ -314,7 +389,7 @@ fn run(s: &mut Session, p: &Json) -> Result<Json> {
             }
             if count > 0 {
                 // Inserting sheets makes this structural, so retain the variable edit's array check.
-                check_arrays(&before, &cx.wb)?;
+                check_arrays(&before, &cx.wb, &[])?;
             }
             Ok(write_reports(cx, sheet, built))
         })?

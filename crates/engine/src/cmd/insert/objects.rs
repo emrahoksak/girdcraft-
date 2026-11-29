@@ -88,6 +88,7 @@ pub(super) fn insert_picture(s: &mut Session, p: &Json) -> Result<Json> {
             mode: anchor_mode_param(p).unwrap_or(gridcraft_model::AnchorMode::MoveOnly),
         },
         data: data.into(),
+        macro_: String::new(),
         mime,
         alt: str_param(p, "alt").unwrap_or("").into(),
     };
